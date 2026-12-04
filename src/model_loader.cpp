@@ -50,9 +50,11 @@ namespace {
     public:
         explicit ChunkedFileReader(const std::string& path) {
             fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#if defined(POSIX_FADV_SEQUENTIAL)  // Apple has no posix_fadvise; read-ahead is its default.
             if (fd_ >= 0) {
                 posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
             }
+#endif
         }
         ~ChunkedFileReader() {
             if (fd_ >= 0) {
