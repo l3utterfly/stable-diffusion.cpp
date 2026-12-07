@@ -235,7 +235,9 @@ namespace LLaDAImage {
             }
 
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);
-            sd::ggml_graph_cut::mark_graph_cut(txt_img, "llada_image.prelude", "txt_img");
+            // Not "llada_image.prelude": a segment holds every node its group's cuts depend on,
+            // so sharing that group put all refiner blocks into the first segment.
+            sd::ggml_graph_cut::mark_graph_cut(txt_img, "llada_image.unified", "txt_img");
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<ZImage::JointTransformerBlock>(blocks["layers." + std::to_string(i)]);

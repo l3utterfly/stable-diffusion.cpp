@@ -878,7 +878,9 @@ namespace ZImage {
             }
 
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, hidden_size]
-            sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.prelude", "txt_img");
+            // Not "z_image.prelude": a segment holds every node its group's cuts depend on,
+            // so sharing that group put all refiner blocks into the first segment.
+            sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.unified", "txt_img");
 
             std::vector<ggml_tensor*> main_hints;
             if (control_ctx != nullptr) {
