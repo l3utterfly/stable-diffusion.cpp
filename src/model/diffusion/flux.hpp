@@ -16,7 +16,7 @@
 #include "model/diffusion/sefi_image.hpp"
 #include "model_loader.h"
 
-#define FLUX_GRAPH_SIZE 10240
+#define FLUX_GRAPH_SIZE 32768
 
 namespace Flux {
 
@@ -560,9 +560,63 @@ namespace Flux {
         return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx, branch, gate));
     }
 
+    // Token spans for running per-token work in chunks, or none to keep the whole
+    // tensor. Reference-image edits on Klein 9B made one block's activations larger
+    // than a whole pre-v79 HTP budget, and a graph-cut segment cannot be smaller
+    // than one block. Chunking costs about 10% of a block's time, so HTP chunks
+    // only when `whole_bytes`, the caller's estimate of the unchunked live set,
+    // passes 3/4 of the budget; the rest is left for the block's weights.
+    // SD_FLUX_TOKEN_CHUNK forces a chunk size on any backend (0 disables).
+    // Each chunk adds graph nodes; FLUX_GRAPH_SIZE covers the cap of eight.
+    __STATIC_INLINE__ std::vector<std::pair<int64_t, int64_t>> token_chunks(GGMLRunnerContext* ctx,
+                                                                            int64_t n_token,
+                                                                            double whole_bytes) {
+        int64_t chunk_size   = 0;
+        const size_t budget  = ctx->max_graph_vram_bytes;
+        if (const char* env = std::getenv("SD_FLUX_TOKEN_CHUNK")) {
+            chunk_size = std::max<int64_t>(0, std::atoll(env));
+        } else if (sd_backend_is(ctx->backend, "HTP") && budget > 0 && budget != SIZE_MAX &&
+                   whole_bytes * 4 > static_cast<double>(budget) * 3) {
+            chunk_size = 1024;
+        }
+        std::vector<std::pair<int64_t, int64_t>> spans;
+        // Chunk outputs are expanded into the graph as they are built, which fixes
+        // the order gallocr frees them in; without a graph there is no saving.
+        if (chunk_size <= 0 || n_token <= chunk_size || ctx->graph == nullptr) {
+            return spans;
+        }
+        const int64_t count = std::min<int64_t>((n_token + chunk_size - 1) / chunk_size, 8);
+        const int64_t step  = ((n_token + count - 1) / count + 31) / 32 * 32;
+        for (int64_t start = 0; start < n_token; start += step) {
+            spans.emplace_back(start, std::min(step, n_token - start));
+        }
+        return spans;
+    }
+
+    // [N, n_token, C] -> [N, len, C]
+    __STATIC_INLINE__ ggml_tensor* token_slice(GGMLRunnerContext* ctx, ggml_tensor* t, int64_t start, int64_t len) {
+        auto view = ggml_view_3d(ctx->ggml_ctx, t, t->ne[0], len, t->ne[2], t->nb[1], t->nb[2], start * t->nb[1]);
+        return t->ne[2] == 1 ? view : ggml_cont(ctx->ggml_ctx, view);
+    }
+
+    // Runs per-token `fn(start, len)` chunk by chunk and joins the outputs by token.
+    template <typename Fn>
+    __STATIC_INLINE__ ggml_tensor* concat_token_chunks(GGMLRunnerContext* ctx,
+                                                       const std::vector<std::pair<int64_t, int64_t>>& spans,
+                                                       Fn fn) {
+        ggml_tensor* out = nullptr;
+        for (const auto& [start, len] : spans) {
+            auto y = fn(start, len);
+            out    = out ? ggml_concat(ctx->ggml_ctx, out, y, 1) : y;
+            ggml_build_forward_expand(ctx->graph, out);
+        }
+        return out;
+    }
+
     struct DoubleStreamBlock : public GGMLBlock {
         bool prune_mod;
         int idx = 0;
+        int64_t img_mlp_width;  // width of the MLP's first projection
 
     public:
         DoubleStreamBlock(int64_t hidden_size,
@@ -577,6 +631,7 @@ namespace Flux {
                           bool use_mlp_silu_act = false)
             : idx(idx), prune_mod(prune_mod) {
             int64_t mlp_hidden_dim = static_cast<int64_t>(hidden_size * mlp_ratio);
+            img_mlp_width          = mlp_hidden_dim * (use_yak_mlp || use_mlp_silu_act ? 2 : 1);
 
             if (!prune_mod && !share_modulation) {
                 blocks["img_mod"] = std::shared_ptr<GGMLBlock>(new Modulation(hidden_size, true));
@@ -734,12 +789,21 @@ namespace Flux {
                                              attn->nb[2],
                                              txt->ne[1] * attn->nb[1]);  // [N, n_img_token, hidden_size]
 
-            // calculate the img bloks
-            img = Flux::gated_residual(ctx, img, img_attn->post_attention(ctx, img_attn_out), img_mod1.gate);
-
-            auto img_mlp_out = img_mlp->forward(ctx, Flux::modulate(ctx, img_norm2->forward(ctx, img), img_mod2.shift, img_mod2.scale));
-
-            img = Flux::gated_residual(ctx, img, img_mlp_out, img_mod2.gate);
+            // calculate the img bloks; everything after attention is per token
+            auto img_post = [&](ggml_tensor* x, ggml_tensor* x_attn) {
+                x            = Flux::gated_residual(ctx, x, img_attn->post_attention(ctx, x_attn), img_mod1.gate);
+                auto mlp_out = img_mlp->forward(ctx, Flux::modulate(ctx, img_norm2->forward(ctx, x), img_mod2.shift, img_mod2.scale));
+                return Flux::gated_residual(ctx, x, mlp_out, img_mod2.gate);
+            };
+            // Calibrated on Klein 9B (HTP v79): ~2.8x the MLP input per image token.
+            auto img_spans = token_chunks(ctx, img->ne[1], 2.8 * 4.0 * img_mlp_width * img->ne[1] * img->ne[2]);
+            if (img_spans.empty()) {
+                img = img_post(img, img_attn_out);
+            } else {
+                img = concat_token_chunks(ctx, img_spans, [&](int64_t start, int64_t len) {
+                    return img_post(token_slice(ctx, img, start, len), token_slice(ctx, img_attn_out, start, len));
+                });
+            }
 
             // calculate the txt bloks
             txt = Flux::gated_residual(ctx, txt, txt_attn->post_attention(ctx, txt_attn_out), txt_mod1.gate);
@@ -799,6 +863,106 @@ namespace Flux {
             return ModulationOut(ctx, vec, offset);
         }
 
+        // The fused linear1 output is [n_token, 3 * hidden + mlp_mult * mlp_hidden]
+        // and the gated MLP needs several copies of its MLP part. Attention needs
+        // every key and value, but linear1, the MLP, linear2 and the residual are per
+        // token: run those in token chunks (see token_chunks) and keep only the
+        // projected Q/K/V and activated MLP of each chunk.
+        // Weight row views cannot replace the chunks: HTP rejects quantized matmul
+        // weights that are views, since its weights are stored tiled.
+        ggml_tensor* forward_token_chunks(GGMLRunnerContext* ctx,
+                                          ggml_tensor* x,
+                                          ggml_tensor* pe,
+                                          const ModulationOut& mod) {
+            const int64_t n_token = x->ne[1];
+            if (pe == nullptr || pe->ne[3] != n_token || !ggml_is_contiguous(pe)) {
+                return nullptr;
+            }
+            // Calibrated on Klein 9B (HTP v79): ~2.4x the fused linear1 output.
+            const double row = static_cast<double>(hidden_size * 3 + mlp_hidden_dim * mlp_mult_factor);
+            const auto spans = token_chunks(ctx, n_token, 2.4 * 4.0 * row * n_token * x->ne[2]);
+            if (spans.empty()) {
+                return nullptr;
+            }
+
+            auto c        = ctx->ggml_ctx;
+            auto linear1  = std::dynamic_pointer_cast<Linear>(blocks["linear1"]);
+            auto linear2  = std::dynamic_pointer_cast<Linear>(blocks["linear2"]);
+            auto norm     = std::dynamic_pointer_cast<QKNorm>(blocks["norm"]);
+            auto pre_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["pre_norm"]);
+            int64_t hd    = hidden_size / num_heads;
+            // Flash attention reads K and V as F16, so storing them that way changes
+            // nothing and halves the two tensors that span every token.
+            const ggml_type kv_type = ctx->flash_attn_enabled && !ctx->sage_attn_enabled && ctx->attn_scale <= 0.f
+                                          ? GGML_TYPE_F16
+                                          : GGML_TYPE_F32;
+
+            struct Chunk {
+                ggml_tensor* q;
+                ggml_tensor* k;
+                ggml_tensor* v;
+                ggml_tensor* mlp;
+            };
+            std::vector<Chunk> chunks;
+            for (const auto& [start, len] : spans) {
+                auto x_mod        = Flux::modulate(ctx, pre_norm->forward(ctx, token_slice(ctx, x, start, len)), mod.shift, mod.scale);
+                auto qkv_mlp      = linear1->forward(ctx, x_mod);
+                auto q            = ggml_view_4d(c, qkv_mlp, hd, num_heads, len, qkv_mlp->ne[2],
+                                                 qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], 0);
+                auto k            = ggml_view_4d(c, qkv_mlp, hd, num_heads, len, qkv_mlp->ne[2],
+                                                 qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], qkv_mlp->nb[0] * hidden_size);
+                auto v            = ggml_view_4d(c, qkv_mlp, hd, num_heads, len, qkv_mlp->ne[2],
+                                                 qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], qkv_mlp->nb[0] * 2 * hidden_size);
+                auto pe_chunk     = ggml_view_4d(c, pe, pe->ne[0], pe->ne[1], pe->ne[2], len,
+                                                 pe->nb[1], pe->nb[2], pe->nb[3], start * pe->nb[3]);
+                if (!norm->try_norm_rope(ctx, &q, &k, pe_chunk)) {
+                    q = Rope::apply_rope(ctx, norm->query_norm(ctx, q), pe_chunk);
+                    k = Rope::apply_rope(ctx, norm->key_norm(ctx, k), pe_chunk);
+                }
+                auto mlp = ggml_view_3d(c, qkv_mlp, mlp_hidden_dim * mlp_mult_factor, len, qkv_mlp->ne[2],
+                                        qkv_mlp->nb[1], qkv_mlp->nb[2], hidden_size * 3 * qkv_mlp->nb[0]);
+                if (use_yak_mlp) {
+                    mlp = silu_act(ctx, mlp, false);
+                } else if (use_mlp_silu_act) {
+                    mlp = silu_act(ctx, mlp);
+                } else {
+                    mlp = ggml_ext_gelu(c, mlp, true);
+                }
+                if (kv_type != GGML_TYPE_F32) {
+                    k = ggml_cast(c, k, kv_type);
+                }
+                // Stored as [N, n_head, n_token, d_head], the layout attention permutes V into.
+                v           = ggml_permute(c, v, 0, 2, 1, 3);
+                auto v_cast = ggml_cast(c, v, kv_type);
+                if (!ggml_backend_supports_op(ctx->backend, v_cast)) {
+                    v_cast = ggml_cast(c, ggml_cont(c, v), kv_type);
+                }
+                chunks.push_back({q, k, v_cast, mlp});
+            }
+
+            // gallocr frees in graph order. Expanding each chunk's outputs before the
+            // next chunk is built releases its linear1 output before the next one exists.
+            ggml_tensor* k_all = nullptr;
+            ggml_tensor* v_all = nullptr;
+            for (auto& chunk : chunks) {
+                ggml_build_forward_expand(ctx->graph, chunk.q);
+                ggml_build_forward_expand(ctx->graph, chunk.mlp);
+                k_all = k_all ? ggml_concat(c, k_all, chunk.k, 1) : chunk.k;  // [N * n_head, n_token, d_head]
+                v_all = v_all ? ggml_concat(c, v_all, chunk.v, 1) : chunk.v;  // [N, n_head, n_token, d_head]
+                ggml_build_forward_expand(ctx->graph, k_all);
+                ggml_build_forward_expand(ctx->graph, v_all);
+            }
+
+            auto v_heads = ggml_permute(c, v_all, 0, 2, 1, 3);  // [N, n_token, n_head, d_head]
+            size_t index = 0;
+            return concat_token_chunks(ctx, spans, [&](int64_t start, int64_t len) {
+                const auto& chunk = chunks[index++];
+                auto attn         = ggml_ext_attention_ext(ctx, chunk.q, k_all, v_heads, num_heads, nullptr, true, ctx->flash_attn_enabled);
+                auto y            = linear2->forward_segmented(ctx, attn, chunk.mlp);
+                return Flux::gated_residual(ctx, token_slice(ctx, x, start, len), y, mod.gate);
+            });
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* vec,
@@ -827,6 +991,11 @@ namespace Flux {
                 }
             }
 
+            if (mask == nullptr) {
+                if (auto chunked = forward_token_chunks(ctx, x, pe, mod)) {
+                    return chunked;
+                }
+            }
             auto x_mod   = Flux::modulate(ctx, pre_norm->forward(ctx, x), mod.shift, mod.scale);
             auto qkv_mlp = linear1->forward(ctx, x_mod);  // [N, n_token, hidden_size * 3 + mlp_hidden_dim*mlp_mult_factor]
 
@@ -1744,7 +1913,8 @@ namespace Flux {
                                         ? nullptr
                                         : make_input(pulid_id_tensor);
 
-            auto runner_ctx = get_context();
+            // The graph lets token-chunked blocks fix their node order (see token_chunks).
+            auto runner_ctx = get_context(gf);
 
             ggml_tensor* out = flux.forward(&runner_ctx,
                                             x,

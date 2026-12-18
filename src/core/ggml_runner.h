@@ -78,6 +78,7 @@ struct GGMLRunnerContext {
     bool conv3d_direct_enabled                                       = false;
     bool circular_x_enabled                                          = false;
     bool circular_y_enabled                                          = false;
+    size_t max_graph_vram_bytes                                      = 0;  // 0: no budget
     ggml_tensor* ip_context                                          = nullptr;
     float ip_scale                                                   = 1.0f;
     std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;

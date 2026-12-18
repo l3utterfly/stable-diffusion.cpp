@@ -546,6 +546,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.conv3d_direct_enabled = conv3d_direct_enabled;
     runner_ctx.circular_x_enabled    = circular_x_enabled;
     runner_ctx.circular_y_enabled    = circular_y_enabled;
+    runner_ctx.max_graph_vram_bytes  = max_graph_vram_bytes;
     runner_ctx.weight_adapter        = weight_adapter;
     runner_ctx.debug_tensors         = &debug_tensors;
     runner_ctx.get_cache_tensor      = [this](const std::string& name) {
