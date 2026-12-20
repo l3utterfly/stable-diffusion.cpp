@@ -2,6 +2,7 @@
 #define __SD_MODEL_ADAPTER_LORA_HPP__
 
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
@@ -96,11 +97,32 @@ struct LoraModel : public GGMLRunner {
         std::map<std::string, ggml_tensor*> tensors;
         std::map<std::string, ggml_tensor*> scalars;
         std::set<std::string> scalar_names;
+        // nightmare (dit/132, from 117c): on the NPU an f32 LoRA's matrices are held as f16, which is what its HMX tiles are
+        // anyway: half the memory and half the reads (MOSS-Image's speed LoRA is 1.2 GB of f32). NM_LORA_F16=0 keeps f32.
+        const char* f16_env = getenv("NM_LORA_F16");
+        const bool as_f16   = (f16_env == nullptr || atoi(f16_env) != 0) && runtime_backend != nullptr &&
+                              std::string(ggml_backend_name(runtime_backend)).rfind("HTP", 0) == 0;
+        // nightmare (dit/174): with GGML_HEXAGON_HMX_I8ONLY=1 (8s Gen 3 / 4: fp16 HMX is wrong) an f16 matrix runs on HVX, and the
+        // INT8 HMX takes no f16: MOSS-Image's rank 128 speed LoRA was 70 % of a 512x512 step. Held as Q8_0 the plain pairs run on
+        // the INT8 HMX like the model's own weights (64 in, 32 out: its tile limits). NM_LORA_Q8=0 keeps f16.
+        const char* i8_env  = getenv("GGML_HEXAGON_HMX_I8ONLY");
+        const char* q8_env  = getenv("NM_LORA_Q8");
+        auto reg = as_f16 ? ggml_backend_dev_backend_reg(ggml_backend_get_device(runtime_backend)) : nullptr;
+        auto i8_only = reg ? reinterpret_cast<bool (*)(ggml_backend_t)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_is_i8only")) : nullptr;
+        const bool as_q8 = as_f16 && (i8_only ? i8_only(runtime_backend) : i8_env && atoi(i8_env)) &&
+                           (!q8_env || atoi(q8_env) != 0);
+        size_t n_q8         = 0;
         for (const auto& [name, source] : sources) {
             if (filter && !filter(name))
                 continue;
             const bool scalar  = source.nelements() == 1 && (ends_with(name, ".alpha") || ends_with(name, ".scale"));
-            auto* tensor       = ggml_new_tensor(params_ctx, scalar ? GGML_TYPE_F32 : source.type, source.n_dims, source.ne);
+            const ggml_type type = scalar ? GGML_TYPE_F32 : as_f16 && source.type == GGML_TYPE_F32 && source.n_dims == 2 ? GGML_TYPE_F16 : source.type;
+            const bool q8 = as_q8 && !scalar && source.n_dims == 2 && source.ne[0] % 64 == 0 && source.ne[1] % 32 == 0 &&
+                            (source.type == GGML_TYPE_F32 || source.type == GGML_TYPE_F16 || source.type == GGML_TYPE_BF16) &&
+                            (contains(name, ".lora_down") || contains(name, ".lora_up"));
+            n_q8 += q8 ? 1 : 0;
+            auto* tensor         = ggml_new_tensor(params_ctx, q8 ? GGML_TYPE_Q8_0 : type, source.n_dims, source.ne);
             lora_tensors[name] = tensor;
             if (scalar) {
                 tensor->data  = &scalar_values[tensor];
@@ -109,6 +131,9 @@ struct LoraModel : public GGMLRunner {
             } else {
                 tensors[name] = tensor;
             }
+        }
+        if (as_q8) {
+            LOG_INFO("LoRA for the INT8 HMX: %zu of %zu tensors held as Q8_0", n_q8, sources.size());
         }
         // These values are consumed while constructing the graph, before weight preparation.
         if (!scalars.empty()) {
@@ -879,11 +904,28 @@ struct LoraModel : public GGMLRunner {
             }
             scale_value *= multiplier;
 
+            // nightmare dit/117: on a linear the LoRA's scale goes on the rank-wide intermediate, not on the output, and is
+            // dropped at exactly 1 (alpha == rank at strength 1: MOSS's speed LoRAs). The output-side SCALE streamed an f32
+            // [out x tokens] tensor through DDR per adapted linear (MOSS 4-step 1024^2 on the S25: 0.85 s of a 15.1 s step),
+            // and the pictures do not change (MOSS 4-step, Anima Turbo: md5 as before). dit/117b keeps the up matmul
+            // and its ADD apart, which is faster there. NM_LORA_SCALE_OUT=1 restores the old placement, for an A/B.
+            static const bool nm_scale_out = [] {
+                const char* e = getenv("NM_LORA_SCALE_OUT");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            bool scaled = false;
+
             ggml_tensor* lx;
             if (!is_conv2d) {
                 lx = ggml_ext_linear(ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
                 if (lora_mid) {
                     lx = ggml_ext_linear(ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
+                }
+                if (!nm_scale_out) {
+                    if (scale_value != 1.0f) {
+                        lx = ggml_ext_scale(ctx, lx, scale_value, true);
+                    }
+                    scaled = true;
                 }
                 lx = ggml_ext_linear(ctx, lx, lora_up, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
             } else {  // OP_CONV2D
@@ -933,7 +975,7 @@ struct LoraModel : public GGMLRunner {
                                       forward_params.conv2d.scale);
             }
 
-            auto curr_out_diff = ggml_ext_scale(ctx, lx, scale_value, true);
+            auto curr_out_diff = scaled ? lx : ggml_ext_scale(ctx, lx, scale_value, true);
             if (out_diff == nullptr) {
                 out_diff = curr_out_diff;
             } else {
@@ -974,6 +1016,72 @@ struct LoraModel : public GGMLRunner {
         }
 
         return out_diff;
+    }
+
+    // nightmare (dit/120): this LoRA's plain down / up pair on a linear, for ggml_mul_mat_ex. false: it touches the tensor
+    // in a way that op does not hold (LoKr, a mid matrix, parts joined along the output, a shape to warn about), and the
+    // caller takes get_out_diff. true with nothing appended: it does not touch the tensor.
+    struct LinearPair {
+        ggml_tensor* down;
+        ggml_tensor* up;
+        float scale;
+    };
+    // nightmare (dit/176): with rows, for the weight's outputs [row0, row0 + rows) alone. A LoRA joined from parts (dit/093: q, k and
+    // v on one proj.qkv) is then the plain pair of the part that is those rows; up has rows outputs there, all of w's otherwise.
+    bool has_joined_lora(const std::string& name) const {
+        return lora_tensors.find("lora." + name + ".1.lora_down") != lora_tensors.end();
+    }
+    bool get_linear_pair(const std::string& name, ggml_tensor* w, std::vector<LinearPair>& pairs, std::vector<std::string>& used,
+                         int64_t row0 = 0, int64_t rows = 0) {
+        std::string pre = "lora." + name;
+        auto has        = [&](const std::string& n) { return lora_tensors.find(n) != lora_tensors.end(); };
+        if (has(pre + ".lokr_w1") || has(pre + ".lokr_w1_a") || has(pre + ".1.lokr_w1") || has(pre + ".1.lokr_w1_a")) {
+            return false;
+        }
+        int64_t n_out = w->ne[1];
+        if (has(pre + ".1.lora_down") || has(pre + ".1.lora_up")) {
+            std::string mine;
+            int64_t at = 0;
+            for (int i = 0; rows > 0; i++) {  // the parts as get_out_diff walks them
+                const std::string part = i == 0 ? pre : pre + "." + std::to_string(i);
+                if (!has(part + ".lora_down") || !has(part + ".lora_up")) {
+                    break;
+                }
+                const int64_t n = lora_tensors[part + ".lora_up"]->ne[1];
+                if (at == row0 && n == rows) {
+                    mine = part;
+                }
+                at += n;
+            }
+            if (mine.empty() || at != w->ne[1]) {
+                return false;
+            }
+            pre   = mine;
+            n_out = rows;
+        }
+        if (!has(pre + ".lora_down") || !has(pre + ".lora_up")) {
+            return true;
+        }
+        ggml_tensor* down = lora_tensors[pre + ".lora_down"];
+        ggml_tensor* up   = lora_tensors[pre + ".lora_up"];
+        if (swapped_lora_up_tensors.count(pre + ".lora_up") || has(pre + ".lora_mid") || ggml_n_dims(down) > 2 || ggml_n_dims(up) > 2 || down->ne[0] != w->ne[0] ||
+            up->ne[1] != n_out || up->ne[0] != down->ne[1]) {
+            return false;
+        }
+        // Match get_out_diff, including Layla's file-level alpha and baked scales.
+        const int64_t rank = down->ne[ggml_n_dims(down) - 1];
+        float scale_value = metadata_alpha >= 0.f ? metadata_alpha / rank : 1.f;
+        if (has(pre + ".scale")) {
+            scale_value = scalar_value(lora_tensors[pre + ".scale"]);
+            used.push_back(pre + ".scale");
+        } else if (has(pre + ".alpha")) {
+            scale_value = scalar_value(lora_tensors[pre + ".alpha"]) / down->ne[ggml_n_dims(down) - 1];
+            used.push_back(pre + ".alpha");
+        }
+        used.push_back(pre + ".lora_down");
+        used.push_back(pre + ".lora_up");
+        pairs.push_back({down, up, scale_value * multiplier});
+        return true;
     }
 
     ggml_cgraph* build_lora_graph(const std::map<std::string, ggml_tensor*>& model_tensors,
@@ -1138,6 +1246,90 @@ public:
         return ggml_add(ctx, out, addend);
     }
 
+    // nightmare (dit/120): the linear and its LoRAs as one op where the backend has it (ggml-hexagon, v75-v81), so the
+    // low-rank product is added inside the HMX accumulator instead of through two f32 [out x tokens] tensors in DDR.
+    // nullptr: the separate matmuls, as before. NM_LORA_FUSED=0 forces them, for an A/B.
+    ggml_tensor* linear_with_lora(ggml_context* ctx,
+                                  ggml_backend_t backend,
+                                  ggml_tensor* x,
+                                  ggml_tensor* w,
+                                  ggml_tensor* b,
+                                  const std::string& prefix,
+                                  const WeightAdapter::ForwardParams& forward_params,
+                                  const FusedLinear* build  = nullptr,
+                                  ggml_tensor* weight_scale = nullptr,
+                                  int64_t row0              = 0,
+                                  int64_t rows              = 0) {
+        static const bool off = [] {
+            const char* e = getenv("NM_LORA_FUSED");
+            return e != nullptr && atoi(e) == 0;
+        }();
+        // nightmare (dit/128): the input scale and a weight scale go into the op. The f32 precision hint does not: the one
+        // backend that takes the op (the HTP) does not read it on the separate matmuls either.
+        const bool scaled = forward_params.linear.scale != 1.f || weight_scale != nullptr;
+        if (off || backend == nullptr || !sd_backend_is(backend, "HTP") || (scaled && build != nullptr) ||
+            !std::isfinite(forward_params.linear.scale) || forward_params.linear.scale <= 0.f ||
+            x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || ggml_n_dims(w) > 2 || x->ne[0] != w->ne[0] ||
+            (b != nullptr && (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ggml_nelements(b) != w->ne[1]))) {
+            return nullptr;
+        }
+        std::vector<LoraModel::LinearPair> pairs;
+        std::vector<std::vector<std::string>> used(lora_models.size());
+        for (size_t i = 0; i < lora_models.size(); i++) {
+            if (!lora_models[i]->get_linear_pair(prefix + "weight", w, pairs, used[i], row0, rows)) {
+                return nullptr;
+            }
+        }
+        if ((pairs.empty() && build == nullptr) || pairs.size() > GGML_MUL_MAT_EX_MAX_LORA) {
+            return nullptr;
+        }
+        ggml_tensor* down[GGML_MUL_MAT_EX_MAX_LORA];
+        ggml_tensor* up[GGML_MUL_MAT_EX_MAX_LORA];
+        float scale[GGML_MUL_MAT_EX_MAX_LORA];
+        for (size_t i = 0; i < pairs.size(); i++) {
+            down[i]  = pairs[i].down;
+            up[i]    = pairs[i].up;
+            scale[i] = pairs[i].scale;
+            auto fp = [](ggml_tensor* t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16; };
+            if (!fp(down[i]) || !fp(up[i])) {
+                return nullptr;
+            }
+        }
+        const int n_lora = (int)pairs.size();
+        ggml_tensor* out = build != nullptr ? (*build)(w, n_lora, down, up, scale) : scaled ? ggml_mul_mat_ex_scaled(ctx, w, x, b, n_lora, down, up, scale, weight_scale, forward_params.linear.scale)
+                                                                                             : ggml_mul_mat_ex(ctx, w, x, b, n_lora, down, up, scale, GGML_MUL_MAT_EX_NONE);
+        if (out == nullptr || !ggml_backend_supports_op(backend, out)) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < lora_models.size(); i++) {
+            for (const auto& name : used[i]) {
+                lora_models[i]->applied_lora_tensors.insert(name);
+            }
+        }
+        return out;
+    }
+
+    ggml_tensor* scaled_linear_with_lora(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* x, ggml_tensor* w, ggml_tensor* weight_scale, ggml_tensor* b, const std::string& prefix, ForwardParams forward_params) override {
+        for (auto& lora_model : lora_models) {  // a change of the weight itself is add_lora_to_output's
+            if (lora_model->get_weight_diff(prefix + "weight", backend, ctx, w, false) != nullptr) {
+                return nullptr;
+            }
+        }
+        return linear_with_lora(ctx, backend, x, w, b, prefix, forward_params, nullptr, weight_scale);
+    }
+
+    ggml_tensor* linear_fused(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* x, ggml_tensor* w, const std::string& prefix, const FusedLinear& build,
+                              int64_t row0 = 0, int64_t rows = 0) override {
+        WeightAdapter::ForwardParams forward_params;
+        forward_params.op_type = ForwardParams::op_type_t::OP_LINEAR;
+        w                      = patch_weight(ctx, backend, w, prefix + "weight", false);
+        return linear_with_lora(ctx, backend, x, w, nullptr, prefix, forward_params, &build, nullptr, row0, rows);
+    }
+
+    bool has_joined_lora(const std::string& weight_name) const override {  // nightmare (dit/176)
+        return std::any_of(lora_models.begin(), lora_models.end(), [&](const auto& m) { return m->has_joined_lora(weight_name); });
+    }
+
     ggml_tensor* forward_with_lora(ggml_context* ctx,
                                    ggml_backend_t backend,
                                    ggml_tensor* x,
@@ -1151,6 +1343,9 @@ public:
         }
         ggml_tensor* out;
         if (forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR) {
+            if (ggml_tensor* fused = linear_with_lora(ctx, backend, x, w, b, prefix, forward_params)) {
+                return fused;
+            }
             out = ggml_ext_linear(ctx, x, w, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
             if (b) {
                 out = add_to_output(ctx, backend, out, b);

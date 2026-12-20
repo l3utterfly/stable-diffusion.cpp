@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "core/ggml_extend_backend.h"
+#include "ggml-hexagon.h"
+#include "pipeline/decode_check.hpp"
 #include "core/ggml_graph_cut.h"
 #include "core/ggml_runner.h"
 #include "core/ggml_tensor_utils.h"
@@ -245,6 +247,7 @@ bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
         }
     }
     runner_state_.ready = false;
+    model_manager->set_runner_retention(false, false);
     if (!reset_runners(groups)) {
         return false;
     }
@@ -256,9 +259,26 @@ bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
         config_ = std::move(next_config);
     }
     version = next_version;
-    if (!build_runners(groups)) {
+    if (!configure_htp(true, false) || !build_runners(groups)) {
         reset_runners(all_runner_groups());
         return false;
+    }
+    if (htp_arch_) {
+        // dit/171 and dit/095. Keep only what fits on this device and release
+        // on model changes, LoRAs and explicit memory pressure.
+        const int64_t available = sd::backend_fit::available_ram_bytes();
+        const size_t dit_size   = model_manager->registered_params_size({ModelComponent::Diffusion});
+        const size_t limit      = max_vram_assignment.bytes_for_backend(backend_for(SDBackendModule::DIFFUSION));
+        const bool fits = dit_size && (!limit || dit_size <= limit) && available >= 2500000000LL &&
+                          dit_size <= static_cast<size_t>(available - 2500000000LL);
+        const char* keep = std::getenv("NM_KEEP_DIT");
+        const char* runners = std::getenv("NM_KEEP_RUNNERS");
+        htp_keep_dit_ = fits && (keep ? std::atoi(keep) != 0 : version == VERSION_MOSS_IMAGE && htp_arch_ >= 79);
+        const size_t other = model_manager->registered_params_size({ModelComponent::Conditioner, ModelComponent::VAE});
+        htp_keep_runners_ = fits && (!limit || other <= limit - dit_size) &&
+                            other <= static_cast<size_t>(available - 2500000000LL) - dit_size &&
+                            (runners ? std::atoi(runners) != 0 : version == VERSION_ANIMA && available >= 11000000000LL);
+        model_manager->set_runner_retention(htp_keep_dit_, htp_keep_runners_);
     }
     capture_runner_sources();
     return true;
@@ -582,6 +602,67 @@ bool StableDiffusionGGML::load_control_net_from_file(const std::string& path) {
     auto next_config = std::make_unique<ModelConfig>(*config_);
     next_config->set_control_net(file_id, path);
     return apply_model_update(std::move(candidate), std::move(next_config), {RunnerGroup::ControlNet});
+}
+
+// Nightmare Mobile DitRoute / DitWeights. Count elements, not tensors. A
+// mostly F16 or K-quant model does not benefit from converting a few matrices.
+static bool htp_prefers_int8(SDVersion version, const ModelLoader& loader) {
+    if (version != VERSION_MOSS_IMAGE && version != VERSION_KREA2 && version != VERSION_ANIMA &&
+        !sd_version_is_flux2(version) && !sd_version_is_z_image(version)) {
+        return false;
+    }
+    uint64_t total = 0, fast = 0;
+    for (const auto& [name, tensor] : loader.get_tensor_storage_map()) {
+        if (tensor.n_dims != 2 || name.find("model.diffusion_model.") != 0) continue;
+        const auto type = tensor.expected_type != GGML_TYPE_COUNT ? tensor.expected_type :
+                          tensor.is_f8_e4m3 ? GGML_TYPE_F8_E4M3 : tensor.type;
+        const uint64_t count = tensor.nelements();
+        total += count;
+        if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_F8_E4M3) {
+            fast += count;
+        }
+    }
+    return total == 0 || fast > total / 2;
+}
+
+bool StableDiffusionGGML::configure_htp(bool model_changed, bool lora_active) {
+    auto backend = backend_for(SDBackendModule::DIFFUSION);
+    auto device  = backend ? ggml_backend_get_device(backend) : nullptr;
+    auto reg     = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+    auto configure = reg ? reinterpret_cast<ggml_backend_hexagon_configure_dit_t>(
+                               ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_configure_dit")) : nullptr;
+    if (!configure) return backend != nullptr;
+
+    if (model_changed) htp_prefer_int8_ = htp_prefers_int8(version, model_manager->loader());
+    ggml_hexagon_dit_config cfg{};
+    cfg.prefer_int8   = htp_prefer_int8_;
+    cfg.video         = sd_version_is_wan(version);
+    cfg.lora_active   = lora_active;
+    cfg.lora_merged   = lora_active && apply_lora_immediately;
+    cfg.model_changed = model_changed;
+    const auto route  = configure(backend, &cfg);
+    if (route == GGML_HEXAGON_DIT_ERROR) {
+        LOG_ERROR("HTP session failed during kernel selection");
+        return false;
+    }
+    if (model_changed) {
+        // On v73, Qwen 2.1 can decode vertically repeated copies even with
+        // small tiles. Limit INT8-only VAE to the verified families.
+        htp_arch_ = cfg.arch;
+        backend_manager.set_cpu_vae_fallback(false);
+        const bool cpu_vae = (version == VERSION_QWEN_IMAGE_2_1 && cfg.arch < 75) ||
+                             route == GGML_HEXAGON_DIT_HVX ||
+                             (route == GGML_HEXAGON_DIT_INT8_ONLY && version != VERSION_MOSS_IMAGE &&
+                              !sd_version_is_flux2(version));
+        if (cpu_vae && backend_manager.runtime_backend(SDBackendModule::VAE) == backend) {
+            backend_manager.set_cpu_vae_fallback(true);
+        }
+        const char* mode = route == GGML_HEXAGON_DIT_INT8_ONLY ? "INT8-only" :
+                           route == GGML_HEXAGON_DIT_MIXED ? "W8A8+FP16" :
+                           route == GGML_HEXAGON_DIT_FP16 ? "FP16" : "HVX";
+        LOG_INFO("DiT HTP v%d, %s, %d HVX workers%s", cfg.arch, mode, cfg.workers, cpu_vae ? ", CPU VAE requested" : "");
+    }
+    return true;
 }
 
 bool StableDiffusionGGML::init_backend() {
@@ -1833,7 +1914,9 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
     int64_t t0 = ggml_time_ms();
     end_runners();
     clear_lora_adapters();
-    if (!model_manager->prepare_lora_sources(all_loras)) {
+    const bool allow_retention = all_loras.empty() && conditioning_loras_.empty() && runtime_lora_models.empty();
+    model_manager->set_runner_retention(htp_keep_dit_ && allow_retention, htp_keep_runners_ && allow_retention);
+    if (!configure_htp(false, !all_loras.empty()) || !model_manager->prepare_lora_sources(all_loras)) {
         conditioning_cache_->clear();
         return false;
     }
@@ -2950,6 +3033,8 @@ int StableDiffusionGGML::get_image_channels() const {
 
 int StableDiffusionGGML::get_image_seq_len(int h, int w) {
     int vae_scale_factor = get_vae_scale_factor();
+    // dit/103: FLUX.1 schedules use packed 2x2 tokens.
+    if (sd_version_is_flux(version) && version != VERSION_CHROMA_RADIANCE) vae_scale_factor *= 2;
     return (h / vae_scale_factor) * (w / vae_scale_factor);
 }
 
@@ -3045,6 +3130,25 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
             return {};
         }
         auto decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y);
+        // dit/159: a successful decode can still contain clipped random
+        // static. Retry once at the same tiling, retaining the cleaner image.
+        const char* retry = std::getenv("NM_DECODE_RETRY");
+        if (!decode_video && !decoded.empty() && decoded.dim() >= 3 && get_cancel_flag() != SD_CANCEL_ALL &&
+            (retry ? std::atoi(retry) > 0 : sd_backend_is(backend_for(SDBackendModule::VAE), "HTP"))) {
+            const int64_t w = decoded.shape()[0], h = decoded.shape()[1];
+            const int64_t planes = w > 0 && h > 0 ? decoded.numel() / w / h : 0;
+            const size_t bad = nm_static_cells(decoded.data(), w, h, planes);
+            if (bad >= NM_STATIC_CELLS || (retry && std::atoi(retry) == 2)) {
+                auto again = first_stage_model->decode(n_threads, latents, tiling_params, false, circular_x, circular_y);
+                if (!again.empty() && again.shape() == decoded.shape()) {
+                    const size_t left = nm_static_cells(again.data(), w, h, planes);
+                    LOG_INFO("VAE decode check found %zu suspect cells, retry found %zu", bad, left);
+                    if (left < bad) decoded = std::move(again);
+                } else {
+                    LOG_WARN("VAE decode retry failed, retaining first pass");
+                }
+            }
+        }
         if (!decoded.empty() ||
             !sd::backend_fit::prepare_vae_decode_retry_tiling(tiling_params, prefer_temporal_tiling,
                                                               first_stage_model->last_compute_status(),

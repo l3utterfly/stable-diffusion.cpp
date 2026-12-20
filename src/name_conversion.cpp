@@ -1491,6 +1491,7 @@ std::vector<std::string> cond_stage_model_prefix_vec = {
 
 std::vector<std::string> diffuison_model_prefix_vec = {
     "model.diffusion_model.",
+    "model.high_noise_diffusion_model.",  // Wan 2.2 A14B high-noise expert LoRAs (dit/049)
 };
 
 std::vector<std::string> first_stage_model_prefix_vec = {

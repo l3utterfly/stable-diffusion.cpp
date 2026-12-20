@@ -940,10 +940,19 @@ namespace WAN {
             auto head = std::dynamic_pointer_cast<Head>(blocks["head"]);
 
             // patch_embedding
-            x = patch_embedding->forward(ctx, x);                                                    // [N*dim, t_len, h_len, w_len]
-            int64_t frame_tokens = x->ne[0] * x->ne[1];                                              // h_len*w_len: one latent frame
-            x = ggml_reshape_3d(ctx->ggml_ctx, x, x->ne[0] * x->ne[1] * x->ne[2], x->ne[3] / N, N);  // [N, dim, t_len*h_len*w_len]
-            x = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [N, t_len*h_len*w_len, dim]
+            // dit/038: as one matmul straight to [N, t_len*h_len*w_len, dim], without the conv path's transpose
+            // (0.7 s a step at 832x480 2 s on the NPU); the conv path stays for any shape it does not cover, and
+            // NM_WAN_CONV_PATCH=1 forces it for an A/B.
+            int64_t frame_tokens = (x->ne[0] / std::get<2>(config.patch_size)) * (x->ne[1] / std::get<1>(config.patch_size));
+            ggml_tensor* tokens  = (N == 1 && getenv("NM_WAN_CONV_PATCH") == nullptr) ? patch_embedding->forward_patch_tokens(ctx, x) : nullptr;
+            if (tokens != nullptr) {
+                x = ggml_reshape_3d(ctx->ggml_ctx, tokens, tokens->ne[0], tokens->ne[1], N);  // [N, t_len*h_len*w_len, dim]
+            } else {
+                x            = patch_embedding->forward(ctx, x);                                                    // [N*dim, t_len, h_len, w_len]
+                frame_tokens = x->ne[0] * x->ne[1];                                                                 // h_len*w_len: one latent frame
+                x            = ggml_reshape_3d(ctx->ggml_ctx, x, x->ne[0] * x->ne[1] * x->ne[2], x->ne[3] / N, N);  // [N, dim, t_len*h_len*w_len]
+                x            = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [N, t_len*h_len*w_len, dim]
+            }
 
             ggml_tensor* audio_local  = nullptr;
             ggml_tensor* audio_global = nullptr;

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,33 @@ __STATIC_INLINE__ bool qknorm_rope_inputs_ok(ggml_tensor* x, ggml_tensor* weight
     return x != nullptr && weight != nullptr && theta != nullptr &&
            x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && theta->type == GGML_TYPE_F32 &&
            ggml_nelements(weight) == x->ne[0] && ggml_nelements(theta) >= x->ne[2] * 2 * x->ne[0];
+}
+
+// dit/071,074: only a prefix rotates in the H3 DiT and video VAE. Reorder
+// those channels and their RMS weights identically for Q and K, so
+// their dot product is unchanged. Identity rotations preserve the tail.
+inline ggml_tensor* try_partial_norm_rope(GGMLRunnerContext* ctx, ggml_tensor* w, float eps,
+                                           ggml_tensor* x, ggml_tensor* theta, int64_t rot_dim) {
+    const int64_t d = x->ne[0];
+    if (!ctx->backend || rot_dim <= 0 || rot_dim > d || rot_dim % 2 != 0 ||
+        !qknorm_rope_inputs_ok(x, w, theta) || theta->ne[2] * 2 != d) return nullptr;
+    auto* c = ctx->ggml_ctx;
+    auto reorder = [&](ggml_tensor* t, int64_t rows) {
+        if (!ggml_is_contiguous(t)) t = ggml_cont(c, t);
+        auto t2  = ggml_reshape_2d(c, t, d, rows);
+        auto rot = ggml_cont(c, ggml_view_2d(c, t2, rot_dim, rows, t2->nb[1], 0));
+        rot      = ggml_reshape_3d(c, rot, rot_dim / 2, 2, rows);
+        rot      = ggml_reshape_2d(c, ggml_cont(c, ggml_permute(c, rot, 1, 0, 2, 3)), rot_dim, rows);
+        if (rot_dim == d) {
+            return rot;
+        }
+        auto tail = ggml_cont(c, ggml_view_2d(c, t2, d - rot_dim, rows, t2->nb[1], rot_dim * ggml_element_size(t2)));
+        return ggml_concat(c, rot, tail, 0);
+    };
+    auto xi          = ggml_reshape_4d(c, reorder(x, x->ne[1] * x->ne[2] * x->ne[3]), d, x->ne[1], x->ne[2], x->ne[3]);
+    auto wi          = ggml_reshape_1d(c, reorder(w, 1), d);
+    ggml_tensor* out = ggml_qknorm_rope(c, xi, wi, theta, eps);
+    return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
 }
 
 class GGMLBlock {
@@ -293,6 +321,17 @@ public:
             }
             return out;
         }
+        if (has_weight_scale && ctx->weight_adapter) {  // nightmare (dit/128)
+            WeightAdapter::ForwardParams forward_params;
+            forward_params.op_type               = WeightAdapter::ForwardParams::op_type_t::OP_LINEAR;
+            forward_params.linear.force_prec_f32 = force_prec_f32;
+            forward_params.linear.scale          = scale;
+            ggml_tensor* patched_bias            = b != nullptr ? ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, b, prefix + "bias") : nullptr;
+            out                                  = ctx->weight_adapter->scaled_linear_with_lora(ctx->ggml_ctx, ctx->backend, x, w, weight_scale, patched_bias, prefix, forward_params);
+            if (out != nullptr) {
+                return out;
+            }
+        }
         if (has_weight_scale) {
             out = ggml_ext_linear(ctx->ggml_ctx, x, w, nullptr, force_prec_f32, scale);
             out = ggml_mul(ctx->ggml_ctx, out, weight_scale);
@@ -345,12 +384,127 @@ public:
         return out;
     }
 
+    // nightmare (dit/121): this linear and what follows its output as one op that build makes, or nullptr (build them apart).
+    // takes_scale (dit/163): build gives the op weight_scale() itself. rows (dit/176): the outputs build makes, for joined LoRAs.
+    ggml_tensor* forward_fused(GGMLRunnerContext* ctx, ggml_tensor* x, const WeightAdapter::FusedLinear& build, bool takes_scale = false,
+                               int64_t row0 = 0, int64_t rows = 0) {
+        ggml_tensor* w = params["weight"];
+        if (!ctx->backend || !sd_backend_is(ctx->backend, "HTP") || bias || (has_weight_scale && !takes_scale) || force_prec_f32 ||
+            (ctx->linear_scale > 0.f ? ctx->linear_scale : scale) != 1.f || x->type != GGML_TYPE_F32 ||
+            x->ne[2] != 1 || x->ne[3] != 1 || ggml_n_dims(w) > 2 || x->ne[0] != w->ne[0]) {
+            return nullptr;
+        }
+        if (ctx->weight_adapter && has_weight_scale) {  // dit/165: a LoRA that changes the weight itself is not under its scale
+            ggml_tensor* own = w;
+            return ctx->weight_adapter->linear_fused(ctx->ggml_ctx, ctx->backend, x, w, prefix, [&](ggml_tensor* pw, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* sc) -> ggml_tensor* {
+                return pw == own ? build(pw, n_lora, down, up, sc) : nullptr;
+            }, row0, rows);
+        }
+        if (ctx->weight_adapter) {
+            return ctx->weight_adapter->linear_fused(ctx->ggml_ctx, ctx->backend, x, w, prefix, build, row0, rows);
+        }
+        ggml_tensor* out = build(w, 0, nullptr, nullptr, nullptr);
+        return out != nullptr && ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+    }
+
+    int64_t in_dim() const { return in_features; }
+
+    ggml_tensor* weight_scale() {
+        return has_weight_scale ? params["weight_scale"] : nullptr;
+    }
+
+    // nightmare (dit/163): forward_fused on this linear's outputs [row0, row0 + rows) alone: q, k, v and an MLP often share one
+    // weight (FLUX, Z-Image), and whole tile rows of it are a weight to ggml_mul_mat_ex (dit/162).
+    // joined (dit/176): a LoRA joined from parts too, where one part is these rows (MOSS-Image; the others keep the whole linear).
+    ggml_tensor* forward_fused_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t row0, int64_t rows, const WeightAdapter::FusedLinear& build,
+                                    bool joined = false) {
+        if (row0 < 0 || rows <= 0 || row0 > out_features || rows > out_features - row0 ||
+            (weight_scale() != nullptr && ggml_nelements(weight_scale()) != 1)) {
+            return nullptr;  // dit/176: the ops below take one scale a weight, and assert it
+        }
+        auto slice = [&](ggml_tensor* t) {
+            return t->ne[1] == rows ? t : ggml_view_2d(ctx->ggml_ctx, t, t->ne[0], rows, t->nb[1], row0 * t->nb[1]);
+        };
+        return forward_fused(ctx, x, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) -> ggml_tensor* {
+            if (n_lora > GGML_MUL_MAT_EX_MAX_LORA || row0 % 32 != 0 || rows % 32 != 0) {
+                return nullptr;
+            }
+            ggml_tensor* ups[GGML_MUL_MAT_EX_MAX_LORA] = {};
+            for (int i = 0; i < n_lora; i++) {
+                ups[i] = slice(up[i]);
+            }
+            return build(slice(w), n_lora, down, ups, scale);
+        }, true, joined ? row0 : 0, joined ? rows : 0);
+    }
+
+    // nightmare (dit/163): q, k or v of one such linear as flash attention takes them, q and k normed and roped on neighbours
+    // (split_half, dit/176: on the split halves, MOSS-Image's)
+    ggml_tensor* forward_heads_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t row0, int64_t rows, int64_t head_dim, ggml_tensor* norm,
+                                    ggml_tensor* pe, float eps, ggml_type type, float out_scale = 1.f, bool split_half = false, bool joined = false) {
+        return forward_fused_rows(ctx, x, row0, rows, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) -> ggml_tensor* {
+            if (head_dim <= 0 || rows % head_dim != 0 || (norm == nullptr) != (pe == nullptr) ||
+                (norm && (norm->type != GGML_TYPE_F32 || ggml_nelements(norm) != head_dim ||
+                          pe->type != GGML_TYPE_F32 || ggml_nelements(pe) < x->ne[1] * 2 * head_dim)) ||
+                (weight_scale() != nullptr && n_lora > 2)) {
+                return nullptr;
+            }
+            ggml_tensor* out = ggml_mul_mat_ex_heads(ctx->ggml_ctx, w, x, n_lora, down, up, scale, head_dim, norm, pe, eps, type);
+            if (norm != nullptr && !split_half) {
+                out = ggml_mul_mat_ex_set_rope_pairs(out);
+            } else if (out_scale != 1.f) {
+                out = ggml_mul_mat_ex_set_out_scale(out, out_scale);
+            }
+            return weight_scale() != nullptr ? ggml_mul_mat_ex_set_weight_scale(out, weight_scale(), nullptr) : out;
+        }, joined);
+    }
+
+    // nightmare (dit/176): all outputs through MOSS-Image's activation, under an fp8 weight's scale as well
+    ggml_tensor* forward_situ(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        ggml_tensor* ws = weight_scale();
+        if (ws != nullptr && ggml_nelements(ws) != 1) {
+            return nullptr;
+        }
+        return forward_fused(ctx, x, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) -> ggml_tensor* {
+            ggml_tensor* out = ggml_mul_mat_ex(ctx->ggml_ctx, w, x, nullptr, n_lora, down, up, scale, GGML_MUL_MAT_EX_SITU);
+            return ws ? ggml_mul_mat_ex_set_weight_scale(out, ws, nullptr) : out;
+        }, true);
+    }
+
+    // nightmare (dit/163): outputs [row0, row0 + 2 rows) as a SwiGLU's two halves. No LoRA, as ggml_mul_mat_ex_swiglu has none.
+    ggml_tensor* forward_swiglu_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t row0, int64_t rows, bool gate_first) {
+        return forward_fused_rows(ctx, x, row0, 2 * rows, [&](ggml_tensor* w, int n_lora, ggml_tensor**, ggml_tensor**, const float*) -> ggml_tensor* {
+            if (n_lora != 0 || rows % 32 != 0) {
+                return nullptr;
+            }
+            ggml_tensor* base  = w->view_src != nullptr ? w->view_src : w;  // a view of a view would not be a slice of the weight
+            auto half          = [&](int64_t at) { return ggml_view_2d(ctx->ggml_ctx, base, base->ne[0], rows, base->nb[1], (row0 + at) * base->nb[1]); };
+            ggml_tensor* first = half(0);
+            ggml_tensor* last  = half(rows);
+            ggml_tensor* out   = ggml_mul_mat_ex_swiglu(ctx->ggml_ctx, gate_first ? first : last, gate_first ? last : first, x);
+            return weight_scale() != nullptr ? ggml_mul_mat_ex_set_weight_scale(out, weight_scale(), weight_scale()) : out;
+        });
+    }
+
+    // nightmare (dit/165): outputs [row0, row0 + rows) with their LoRAs, nothing after them
+    ggml_tensor* forward_plain_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t row0, int64_t rows, bool joined = false) {
+        return forward_fused_rows(ctx, x, row0, rows, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) -> ggml_tensor* {
+            return weight_scale() != nullptr
+                       ? ggml_mul_mat_ex_scaled(ctx->ggml_ctx, w, x, nullptr, n_lora, down, up, scale, weight_scale(), 1.f)
+                       : ggml_mul_mat_ex(ctx->ggml_ctx, w, x, nullptr, n_lora, down, up, scale, GGML_MUL_MAT_EX_NONE);
+        }, joined);
+    }
+
+    bool has_joined_lora(GGMLRunnerContext* ctx) const {  // nightmare (dit/176)
+        return ctx->weight_adapter != nullptr && ctx->weight_adapter->has_joined_lora(prefix + "weight");
+    }
+
     ggml_tensor* forward_segmented(GGMLRunnerContext* ctx,
                                    ggml_tensor* x0,
                                    ggml_tensor* x1) {
         ggml_tensor* w = params["weight"];
         const bool segmented_weight = w->type == GGML_TYPE_F8_E4M3 ||
                                       w->type == GGML_TYPE_Q4_0 ||
+                                      w->type == GGML_TYPE_Q8_0 ||
                                       w->type == GGML_TYPE_MXFP4;
         if (ctx->weight_adapter == nullptr && scale == 1.f &&
             segmented_weight) {
@@ -372,6 +526,67 @@ public:
         return forward(ctx, ggml_concat(ctx->ggml_ctx, x0, x1, 0));
     }
 };
+
+// Nightmare Mobile dit/154,164. Fetch both projections through the adapter
+// interface. A runtime LoRA on either side needs the separate products.
+inline ggml_tensor* try_fused_swiglu(GGMLRunnerContext* ctx, Linear& gate, Linear& up, ggml_tensor* x) {
+    if (!ctx->backend || !sd_backend_is(ctx->backend, "HTP")) return nullptr;
+    auto weight = [&](Linear& linear) {
+        ggml_tensor* result = nullptr;
+        linear.forward_fused(ctx, x, [&](ggml_tensor* w, int n, ggml_tensor**, ggml_tensor**, const float*) -> ggml_tensor* {
+            if (n == 0) result = w;
+            return nullptr;
+        }, true);
+        return result;
+    };
+    auto gate_w = weight(gate);
+    auto up_w = weight(up);
+    auto gs = gate.weight_scale();
+    auto us = up.weight_scale();
+    if (!gate_w || !up_w || gate_w->type != up_w->type || !ggml_are_same_shape(gate_w, up_w) ||
+        (gs != nullptr) != (us != nullptr) || (gs && (ggml_nelements(gs) != 1 || ggml_nelements(us) != 1))) {
+        return nullptr;
+    }
+    auto out = ggml_mul_mat_ex_swiglu(ctx->ggml_ctx, gate_w, up_w, x);
+    if (gs) ggml_mul_mat_ex_set_weight_scale(out, us, gs);
+    return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+}
+
+// nightmare (dit/176, out of dit/129): flash attention on q, k and v as the fused projections give them, or nullptr
+inline ggml_tensor* attend_heads(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, int64_t head_dim, int64_t dim) {
+    ggml_tensor* out = ggml_flash_attn_ext(ctx->ggml_ctx, q, k, v, nullptr, 1.f / sqrtf((float)head_dim), 0, 0);
+    if (!ggml_backend_supports_op(ctx->backend, out)) {
+        return nullptr;
+    }
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    return ggml_reshape_3d(ctx->ggml_ctx, out, dim, q->ne[1], 1);
+}
+
+// nightmare (dit/129, from dit/122): an attention whose q, k and v come straight from their projections in flash attention's
+// layout, q and k normed (RMS) and roped in split halves in the output stage, k and v in f16: no f32 [dim x tokens] tensor
+// between the projections and the attention. MOSS-Image and Anima. nullptr where the backend or a layer does not allow it.
+inline ggml_tensor* split_half_attention_fused(GGMLRunnerContext* ctx, Linear& q_proj, Linear& k_proj, Linear& v_proj,
+                                               ggml_tensor* x_q, ggml_tensor* x_kv, ggml_tensor* q_norm, ggml_tensor* k_norm, float eps,
+                                               ggml_tensor* pe_q, ggml_tensor* pe_k, int64_t head_dim, int64_t dim) {
+    if (!ctx->flash_attn_enabled || ctx->sage_attn_enabled || ctx->attn_scale > 0.f || ctx->backend == nullptr ||
+        pe_q == nullptr || pe_k == nullptr ||
+        pe_q->type != GGML_TYPE_F32 || pe_k->type != GGML_TYPE_F32 ||
+        !q_norm || !k_norm || q_norm->type != GGML_TYPE_F32 || k_norm->type != GGML_TYPE_F32 ||
+        head_dim <= 0 || dim % head_dim || ggml_nelements(q_norm) != head_dim || ggml_nelements(k_norm) != head_dim ||
+        ggml_nelements(pe_q) < x_q->ne[1] * 2 * head_dim || ggml_nelements(pe_k) < x_kv->ne[1] * 2 * head_dim) {
+        return nullptr;
+    }
+    auto c       = ctx->ggml_ctx;
+    auto project = [&](Linear& proj, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* pe, ggml_type type) {
+        return proj.forward_fused(ctx, x, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) {
+            return w->ne[1] == dim ? ggml_mul_mat_ex_heads(c, w, x, n_lora, down, up, scale, head_dim, norm, pe, eps, type) : nullptr;
+        });
+    };
+    ggml_tensor* q = project(q_proj, x_q, q_norm, pe_q, GGML_TYPE_F32);
+    ggml_tensor* k = q ? project(k_proj, x_kv, k_norm, pe_k, GGML_TYPE_F16) : nullptr;
+    ggml_tensor* v = k ? project(v_proj, x_kv, nullptr, nullptr, GGML_TYPE_F16) : nullptr;
+    return v != nullptr ? attend_heads(ctx, q, k, v, head_dim, dim) : nullptr;
+}
 
 __STATIC_INLINE__ bool support_get_rows(ggml_type wtype) {
     switch (wtype) {
@@ -1050,6 +1265,55 @@ public:
                                 std::get<2>(dilation), std::get<1>(dilation), std::get<0>(dilation),
                                 force_prec_f32, ctx->conv3d_direct_enabled);
     }
+
+    // dit/038: a PATCH embedding (kernel == stride, no padding, depth 1, N == 1) as one matmul whose output is
+    // already [out_channels, tokens], tokens w fastest, then h, then t: what the conv's [w, h, t, out] output became
+    // only after a transpose. On Wan that transpose was 3072 x 5070 f32 a step with a strided inner dim, 0.7 s on the
+    // NPU's element-wise copy. Here only the input (48 channels) is rearranged into patches; the weight is read as
+    // the conv's own f32 path reads it, [kw*kh*kd*IC, OC]. Null when it does not apply: call forward() then.
+    ggml_tensor* forward_patch_tokens(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        const int kt = std::get<0>(kernel_size), kh = std::get<1>(kernel_size), kw = std::get<2>(kernel_size);
+        if (kt != 1 || stride != kernel_size || padding != std::make_tuple(0, 0, 0) ||
+            dilation != std::make_tuple(1, 1, 1) || x->ne[3] != in_channels ||
+            x->ne[0] % kw != 0 || x->ne[1] % kh != 0) {
+            return nullptr;
+        }
+        ggml_context* c = ctx->ggml_ctx;
+        ggml_tensor* w  = params["weight"];
+        ggml_tensor* b  = nullptr;
+        if (ctx->weight_adapter) {
+            w = ctx->weight_adapter->patch_weight(c, ctx->backend, w, prefix + "weight");
+            if (w->type != GGML_TYPE_F16) {
+                w = ggml_cast(c, w, GGML_TYPE_F16);
+            }
+        }
+        if (bias) {
+            b = params["bias"];
+            if (ctx->weight_adapter) {
+                b = ctx->weight_adapter->patch_weight(c, ctx->backend, b, prefix + "bias");
+            }
+        }
+        const int64_t wl = x->ne[0] / kw, hl = x->ne[1] / kh, tl = x->ne[2], ic = in_channels;
+        if (!ggml_is_contiguous(x)) {
+            x = ggml_cont(c, x);
+        }
+        // [kw, w, kh, h*t*IC] -> [kw, kh, w, h*t*IC]
+        ggml_tensor* p = ggml_reshape_4d(c, x, kw, wl, kh, hl * tl * ic);
+        p              = ggml_cont(c, ggml_permute(c, p, 0, 2, 1, 3));
+        // [kw*kh, w*h*t, IC] -> [kw*kh, IC, w*h*t]: one patch per column, in the weight's K order
+        p = ggml_reshape_3d(c, p, kw * kh, wl * hl * tl, ic);
+        p = ggml_cont(c, ggml_permute(c, p, 0, 2, 1, 3));
+        p = ggml_reshape_2d(c, p, kw * kh * ic, wl * hl * tl);
+        if (!ggml_is_contiguous(w)) {
+            w = ggml_cont(c, w);
+        }
+        w              = ggml_reshape_2d(c, w, kw * kh * ic, out_channels);
+        ggml_tensor* y = ggml_mul_mat(c, w, p);  // [out_channels, w*h*t]
+        if (b != nullptr) {
+            y = ggml_add(c, y, b);
+        }
+        return y;
+    }
 };
 
 class LayerNorm : public UnaryBlock {
@@ -1219,6 +1483,13 @@ public:
         return x;
     }
 
+    // nightmare (dit/164): the weight as try_forward_rope uses it, for a projection that norms its own output
+    ggml_tensor* rope_weight(GGMLRunnerContext* ctx) {
+        ggml_tensor* w = params["weight"];
+        return ctx->weight_adapter ? ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight") : w;
+    }
+    float epsilon() const { return eps; }
+
     ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, bool interleaved = true) {
         if (ctx->backend == nullptr) {
             return nullptr;
@@ -1231,7 +1502,14 @@ public:
             return nullptr;
         }
         if (!interleaved) {
-            // The fused kernel rotates adjacent pairs. For split-half RoPE, apply
+            // Native split-half rotation (dit/119) skips the permutation on HTP.
+            if (sd_backend_is(ctx->backend, "HTP")) {
+                auto* out = ggml_qknorm_rope_half(ctx->ggml_ctx, x, w, theta, eps);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+            }
+            // Backends limited to adjacent pairs can instead apply
             // the same channel permutation to Q, K and their affine weights;
             // attention scores are invariant under this shared permutation.
             if (x->ne[0] % 2 != 0 || x->ne[3] != 1 || x->nb[0] != ggml_element_size(x)) {

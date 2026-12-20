@@ -52,6 +52,9 @@ struct DeviceResidencyManager {
     virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors)                 = 0;
     virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
     virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors)   = 0;
+    virtual void finish_runner_params(const std::vector<ggml_tensor*>& tensors) {
+        evict_compute_backend_params(tensors);
+    }
     virtual WeightResidencyInfo inspect_compute_backend_params(
         const std::vector<ggml_tensor*>& tensors) const          = 0;
     // True when prepare_params(tensors) only allocates compute-backend buffers and
@@ -65,6 +68,16 @@ struct DeviceResidencyManager {
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
         const std::vector<ggml_tensor*>& protected_params) = 0;
+    // nightmare (dit/151): ensure_compute_backend_capacity for weights that will be loaded while another segment runs.
+    // Everything that unmaps a device buffer happens in here, before that segment starts; evicted buffers are handed
+    // to `required_params` in place.
+    virtual bool reserve_compute_backend_params(
+        const DeviceMemoryRequest& request,
+        const std::vector<ggml_tensor*>& required_params,
+        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+        const std::vector<ggml_tensor*>& protected_params) {
+        return ensure_compute_backend_capacity(request, required_params, preferred_eviction_order, protected_params);
+    }
     virtual WeightPrefetchResult prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) = 0;

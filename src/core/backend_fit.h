@@ -9,6 +9,8 @@
 
 namespace sd::backend_fit {
 
+    int64_t available_ram_bytes();
+
     bool derive_backend_specs(ModelLoader& loader,
                               ggml_type override_wtype,
                               sd::ggml_graph_cut::MaxVramAssignment& budgets,

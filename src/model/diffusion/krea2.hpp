@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <string>
@@ -221,16 +222,37 @@ namespace Krea2 {
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            if (x->ne[2] > 1 && x->ne[3] == 1 && ggml_is_contiguous(x)) {
+                // dit/155: the layerwise text blocks' [dim x layers x tokens] as rows, the one shape the NPU's matmuls take
+                const int64_t rows = x->ne[1], batch = x->ne[2];
+                auto out           = forward(ctx, ggml_reshape_2d(ctx->ggml_ctx, x, x->ne[0], rows * batch));
+                return ggml_reshape_3d(ctx->ggml_ctx, out, out->ne[0], rows, batch);
+            }
             auto gate = std::dynamic_pointer_cast<Linear>(blocks["gate"]);
             auto up   = std::dynamic_pointer_cast<Linear>(blocks["up"]);
             auto down = std::dynamic_pointer_cast<Linear>(blocks["down"]);
 
+            // nightmare (dit/127): silu(gate) * up as the fused op Klein, Z-Image and Fibo use, one pass over the two
+            // [mlp_dim x tokens] tensors. NM_KREA_SWIGLU=0 keeps the separate ops.
+            static const bool split = [] {
+                const char* e = getenv("NM_KREA_SWIGLU");
+                return e != nullptr && atoi(e) == 0;
+            }();
+            // nightmare (dit/154): the two products and the activation as one op, so the two f32 [mlp_dim x tokens] tensors (540 MB a
+            // block at 1024^2) stay in VTCM. The same arithmetic, the same picture. Without a LoRA on them only: with one,
+            // NM_KREA_FFN_FUSED=0 or no such kernel, the ops below.
+            static const bool fused_off = [] {
+                const char* e = getenv("NM_KREA_FFN_FUSED");
+                return e != nullptr && atoi(e) == 0;
+            }();
+            if (!split && !fused_off) {
+                if (auto hidden = try_fused_swiglu(ctx, *gate, *up, x)) {
+                    return down->forward(ctx, hidden);
+                }
+            }
             auto gate_x = gate->forward(ctx, x);
             auto up_x   = up->forward(ctx, x);
-            // Separate SiLU/MUL lets GGML reuse their input buffers on HTP.
-            x = sd_backend_is(ctx->backend, "HTP")
-                    ? ggml_mul(ctx->ggml_ctx, ggml_silu(ctx->ggml_ctx, gate_x), up_x)
-                    : ggml_swiglu_split(ctx->ggml_ctx, gate_x, up_x);
+            x           = split ? ggml_mul(ctx->ggml_ctx, ggml_silu(ctx->ggml_ctx, gate_x), up_x) : ggml_swiglu_split(ctx->ggml_ctx, gate_x, up_x);
             return down->forward(ctx, x);
         }
     };
@@ -299,6 +321,10 @@ namespace Krea2 {
 
             int64_t L = x->ne[1];
             int64_t N = x->ne[2];
+            const bool rows = N > 1 && x->ne[3] == 1 && ggml_is_contiguous(x);  // dit/155, as in KreaSwiGLU
+            if (rows) {
+                x = ggml_reshape_2d(ctx->ggml_ctx, x, x->ne[0], L * N);
+            }
 
             auto q = wq->forward(ctx, x);
             q      = ggml_reshape_4d(ctx->ggml_ctx, q, head_dim_, heads, L, N);
@@ -319,9 +345,12 @@ namespace Krea2 {
                 out = pe != nullptr ? Rope::attention(ctx, q, k, v, pe, mask)
                                     : attention_no_rope(ctx, q, k, v, mask);
             }
-            out = ggml_mul(ctx->ggml_ctx, out, ggml_sigmoid(ctx->ggml_ctx, gate->forward(ctx, x)));
+            if (rows) {
+                out = ggml_reshape_2d(ctx->ggml_ctx, ggml_is_contiguous(out) ? out : ggml_cont(ctx->ggml_ctx, out), out->ne[0], L * N);
+            }
+            out      = ggml_mul(ctx->ggml_ctx, out, ggml_sigmoid(ctx->ggml_ctx, gate->forward(ctx, x)));
             out      = wo->forward(ctx, out);
-            return out;
+            return rows ? ggml_reshape_3d(ctx->ggml_ctx, out, out->ne[0], L, N) : out;
         }
     };
 
@@ -676,7 +705,8 @@ namespace Krea2 {
                              ggml_tensor* context,
                              ggml_tensor* pe,
                              std::vector<ggml_tensor*> ref_latents = {},
-                             bool zero_timestep_refs               = false) {
+                             bool zero_timestep_refs               = false,
+                             const std::string& txt_cache_key      = "") {
             int64_t W = x->ne[0];
             int64_t H = x->ne[1];
             int64_t N = x->ne[3];
@@ -715,8 +745,17 @@ namespace Krea2 {
                 tvec_0          = tproj->forward(ctx, t_0);
             }
 
-            auto txt        = txtfusion->forward(ctx, context);
-            txt             = txtmlp->forward(ctx, txt);
+            // nightmare (dit/153): the text half before the blocks reads the prompt only, not the timestep, and it ran in full
+            // every step: four blocks over 12 encoder layers a token, on the CPU for a file with NVFP4 text weights. It is
+            // kept for the run's later steps, one entry a prompt (a CFG run has two).
+            ggml_tensor* txt = txt_cache_key.empty() ? nullptr : ctx->load_cache_tensor(txt_cache_key);
+            if (txt == nullptr) {
+                txt = txtfusion->forward(ctx, context);
+                txt = txtmlp->forward(ctx, txt);
+                if (!txt_cache_key.empty()) {
+                    ctx->persist_cache_tensor(txt_cache_key, txt);
+                }
+            }
             int64_t txt_len = txt->ne[1];
 
             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
@@ -770,7 +809,26 @@ namespace Krea2 {
             : DiffusionModelRunner(backend, prefix, weight_manager),
               config(Krea2Config::detect_from_weights(tensor_storage_map, prefix)) {
             model = Krea2Model(config);
-            model.init(params_ctx, tensor_storage_map, prefix);
+            model.init(params_ctx, npu_text_types(backend, tensor_storage_map), prefix);
+        }
+
+        // nightmare (dit/155): the text half's NVFP4 weights (a type ggml-hexagon lacks) are held as Q8_0 on the NPU. On the CPU that
+        // half took 12 s of a long prompt's first step. The timestep's layers stay as they are: one row each, 260 M weights.
+        // NM_KREA_TEXT_NPU=0 keeps them on the CPU.
+        static String2TensorStorage npu_text_types(ggml_backend_t backend, String2TensorStorage types) {
+            const char* e = getenv("NM_KREA_TEXT_NPU");
+            if (backend == nullptr || !sd_backend_is(backend, "HTP") || (e != nullptr && atoi(e) == 0)) {
+                return types;
+            }
+            for (auto& entry : types) {
+                TensorStorage& t = entry.second;
+                const bool text  = entry.first.find("txtfusion.") != std::string::npos || entry.first.find("txtmlp.") != std::string::npos ||
+                                   entry.first.find("last.linear.") != std::string::npos;
+                if (text && t.type == GGML_TYPE_NVFP4 && t.expected_type == GGML_TYPE_COUNT && t.ne[0] % 32 == 0) {
+                    t.expected_type = GGML_TYPE_Q8_0;
+                }
+            }
+            return types;
         }
 
         std::string get_desc() override {
@@ -779,6 +837,32 @@ namespace Krea2 {
 
         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
             model.get_param_tensors(tensors, prefix);
+        }
+
+        // dit/153: the prompt's embedding, shape and bytes. The runner's cache lives for one run, in which the weights and
+        // the LoRAs do not change. NM_KREA_TXT_CACHE=0 turns it off.
+        static std::string txt_cache_key(const sd::Tensor<float>& context) {
+            static const bool enabled = [] {
+                const char* e = std::getenv("NM_KREA_TXT_CACHE");
+                return !(e && e[0] == '0');
+            }();
+            if (!enabled) {
+                return "";
+            }
+            uint64_t a       = 1469598103934665603ull;
+            uint64_t b       = 1099511628211ull;
+            const auto& dims = context.shape();
+            for (auto d : dims) {
+                a = (a ^ (uint64_t)d) * 1099511628211ull;
+            }
+            const float* data = context.data();
+            for (int64_t i = 0; i < context.numel(); ++i) {
+                uint32_t v;
+                std::memcpy(&v, data + i, sizeof(v));
+                a = (a ^ v) * 1099511628211ull;
+                b = (b + v) * 6364136223846793005ull + (b >> 29);
+            }
+            return "krea2.txt." + std::to_string(a) + "." + std::to_string(b);
         }
 
         ggml_cgraph* build_graph(const sd::Tensor<float>& x_tensor,
@@ -818,7 +902,8 @@ namespace Krea2 {
             }));
 
             auto runner_ctx  = get_context();
-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero);
+            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents,
+                                             ref_image_params.force_ref_timestep_zero, txt_cache_key(context_tensor));
             ggml_build_forward_expand(gf, out);
             return gf;
         }

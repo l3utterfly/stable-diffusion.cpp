@@ -48,6 +48,7 @@ enum class SDSplitMode {
 class SDBackendManager {
 private:
     SDBackendAssignment runtime_assignment_;
+    bool cpu_vae_fallback_ = false;
     SDBackendAssignment params_assignment_;
     SDBackendAssignment split_mode_assignment_;
     std::unordered_map<std::string, SDBackendHandle> backends_;
@@ -65,6 +66,7 @@ public:
               std::string* error);
     void reset();
 
+    void set_cpu_vae_fallback(bool enabled) { cpu_vae_fallback_ = enabled; }
     ggml_backend_t runtime_backend(SDBackendModule module);
     ggml_backend_t params_backend(SDBackendModule module);
 

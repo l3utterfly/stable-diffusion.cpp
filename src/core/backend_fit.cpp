@@ -163,7 +163,7 @@ namespace sd::backend_fit {
         return out;
     }
 
-    static int64_t available_ram_bytes() {
+    int64_t available_ram_bytes() {
 #if defined(_WIN32)
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
@@ -506,6 +506,30 @@ namespace sd::backend_fit {
         } else {
             if (latent_tile_size_w <= 0 || latent_tile_size_h <= 0 || scale_factor <= 0) {
                 return false;
+            }
+            // Nightmare Mobile dit/180: preserve more context for spatial group
+            // norm on the first retry. A 5/8 tile with 40% overlap spans the
+            // long axis in two tiles and leaves the other axis intact.
+            constexpr float large = 0.625f, overlap = 0.4f;
+            const bool was_large = tiling_params.enabled && tiling_params.target_overlap == overlap &&
+                                   std::min(tiling_params.rel_size_w, tiling_params.rel_size_h) == large &&
+                                   std::max(tiling_params.rel_size_w, tiling_params.rel_size_h) == 1.f;
+            if (!tiling_params.enabled && tiling_params.tile_size_w <= 0 && tiling_params.tile_size_h <= 0 &&
+                std::min(latent_tile_size_w, latent_tile_size_h) >= 8) {
+                const bool tall = latent_tile_size_h >= latent_tile_size_w;
+                tiling_params.enabled        = true;
+                tiling_params.rel_size_w     = tall ? 1.f : large;
+                tiling_params.rel_size_h     = tall ? large : 1.f;
+                tiling_params.target_overlap = overlap;
+                LOG_WARN("VAE decode ran out of memory, retrying with two overlapping tiles");
+                return true;
+            }
+            if (was_large && std::min(latent_tile_size_w, latent_tile_size_h) >= 5) {
+                tiling_params.rel_size_w     = 0.5f;
+                tiling_params.rel_size_h     = 0.5f;
+                tiling_params.target_overlap = 0.5f;
+                LOG_WARN("VAE decode ran out of memory, retrying with half-size tiles");
+                return true;
             }
             auto smaller_tile = [&](int size) {
                 return std::min(size, std::max(4, size / 2));

@@ -318,6 +318,11 @@ public:
     void apply_circular_axes(bool circular_x, bool circular_y);
 
     bool init_backend();
+    bool htp_prefer_int8_ = false;
+    bool htp_keep_dit_ = false;
+    bool htp_keep_runners_ = false;
+    int htp_arch_ = 0;
+    bool configure_htp(bool model_changed, bool lora_active);
 
     bool row_split_active();
 

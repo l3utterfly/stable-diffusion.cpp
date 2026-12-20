@@ -222,6 +222,14 @@ namespace Ideogram4 {
             auto k       = ggml_reshape_4d(ctx->ggml_ctx, qkv_vec[1], head_dim, num_heads, n_token, N);
             auto v       = ggml_reshape_4d(ctx->ggml_ctx, qkv_vec[2], head_dim, num_heads, n_token, N);
 
+            if (pe && x->ne[2] == 1 && !std::getenv("NM_IDEOGRAM_COMPOSED_ROPE")) {
+                auto qr = norm_q->try_forward_rope(ctx, q, pe, false);
+                auto kr = qr ? norm_k->try_forward_rope(ctx, k, pe, false) : nullptr;
+                if (qr && kr) {
+                    auto out = ggml_ext_attention_ext(ctx, qr, kr, v, num_heads, mask, true, ctx->flash_attn_enabled, 1.f / 128.f);
+                    return out_proj->forward(ctx, out);
+                }
+            }
             q = norm_q->forward(ctx, q);
             k = norm_k->forward(ctx, k);
 

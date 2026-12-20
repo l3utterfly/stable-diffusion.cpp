@@ -100,6 +100,11 @@ private:
     std::map<const ggml_tensor*, TensorState*> tensor_states_by_tensor_;
     mutable std::list<ResolvedTensorStates> resolved_tensor_states_;
     std::vector<std::unique_ptr<ParamsStorageBlock>> params_storage_blocks_;
+    // nightmare (dit/151): buffers of evicted weights, kept only inside reserve_compute_backend_params.
+    std::vector<ggml_backend_buffer_t> spare_params_buffers_;
+    bool keep_evicted_buffers_ = false;
+    bool keep_dit_             = false;
+    bool keep_runners_         = false;
     std::vector<std::unique_ptr<ComputeStagingBlock>> compute_staging_blocks_;
     std::map<ggml_backend_t, ggml_backend_buffer_type_t> split_buffer_types_;
     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
@@ -150,6 +155,7 @@ private:
                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
     bool load_tensors(const std::vector<TensorState*>& states);
     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
+    bool should_release_retained_dit(const std::vector<TensorState*>& states) const;
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;
     size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
@@ -176,6 +182,7 @@ private:
                                        const std::unordered_set<TensorState*>* target_states = nullptr);
     void free_compute_staging_block(ComputeStagingBlock& block);
     void free_params_storage_block(ParamsStorageBlock& block);
+    ggml_backend_buffer_t take_spare_params_buffer(ggml_backend_buffer_type_t type, size_t size);
     void erase_params_storage_block(ParamsStorageBlock* block);
     void reset_lora_applied_params();
     bool unregister_tensor_states(const std::unordered_set<TensorState*>& states, size_t* size);
@@ -285,6 +292,8 @@ public:
     bool prefetch_enabled() const override { return !prefetch_disabled_; }
     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
     void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+    void finish_runner_params(const std::vector<ggml_tensor*>& tensors) override;
+    void set_runner_retention(bool dit, bool runners);
     WeightResidencyInfo inspect_compute_backend_params(
         const std::vector<ggml_tensor*>& tensors) const override;
     bool can_prepare_params_during_compute(const std::vector<ggml_tensor*>& tensors) const override;
@@ -292,6 +301,11 @@ public:
                                   ggml_backend_t compute_backend,
                                   size_t resident_bytes) override;
     bool ensure_compute_backend_capacity(
+        const DeviceMemoryRequest& request,
+        const std::vector<ggml_tensor*>& required_params,
+        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+        const std::vector<ggml_tensor*>& protected_params) override;
+    bool reserve_compute_backend_params(
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,

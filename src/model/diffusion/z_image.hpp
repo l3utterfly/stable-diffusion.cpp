@@ -24,6 +24,12 @@
 #endif
 
 namespace ZImage {
+    // nightmare (dit/164): NM_ZIMAGE_FUSED=0 builds every block from separate ops as before
+    inline bool fused_enabled() {
+        static const bool on = [] { const char* e = getenv("NM_ZIMAGE_FUSED"); return e == nullptr || strcmp(e, "0") != 0; }();
+        return on;
+    }
+
     constexpr int Z_IMAGE_GRAPH_SIZE  = 24576;
     constexpr int ADALN_EMBED_DIM     = 256;
     constexpr int SEQ_MULTI_OF        = 32;
@@ -227,6 +233,38 @@ namespace ZImage {
                 out_proj->set_force_prec_f32(true);
                 qkv_proj->set_force_prec_f32(true);
             }
+            // Hexagon: the matmul result passes through fp16, and attention.out's reaches 92k (context_refiner.0)
+            // and 138k (noise_refiner.0) on Q4_0/Q8_0 GGUFs -> inf -> NaN everywhere (SD_NAN_PROBE on the S25).
+            // ROCm's 1/16 keeps it in range. SD_ZIMAGE_OUT_SCALE overrides; fp8 renders right and is left alone.
+            // nightmare dit/099: OpenCL too. The plain Adreno Q4_0 GEMM (a GPU without the dense DP4A kernel, or with it
+            // off) accumulates in half8, so the same 92k/138k overflow there: inf, then a flat green frame (NitroFusion 2
+            // on an 8s Gen 4; the S25 with GGML_OPENCL_Q4_0_DENSE_DP4A=0). A power of two: the DP4A path is unchanged.
+            if ((sd_backend_is(ctx->backend, "HTP") || sd_backend_is(ctx->backend, "OpenCL")) &&
+                out_proj->weight_type() != GGML_TYPE_F8_E4M3) {
+                static const float htp_out_scale = [] {
+                    const char* e = getenv("SD_ZIMAGE_OUT_SCALE");
+                    return e ? (float)atof(e) : 1.f / 16.f;
+                }();
+                out_proj->set_scale(htp_out_scale);
+            }
+
+            // nightmare (dit/164): q, k and v straight from slices of the one weight into flash attention's layout, V / 128 as below
+            if (fused_enabled() && !ctx->sage_attn_enabled && ctx->attn_scale <= 0.f && qk_norm && mask == nullptr && N == 1 && ctx->flash_attn_enabled && ctx->backend != nullptr &&
+                pe != nullptr && pe->type == GGML_TYPE_F32 && ggml_is_contiguous(pe)) {
+                constexpr float v_scale = 1.f / 128.f;
+                auto q_norm    = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
+                auto k_norm    = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
+                const int64_t qd = num_heads * head_dim, kd = num_kv_heads * head_dim;
+                ggml_tensor* fq = qkv_proj->forward_heads_rows(ctx, x, 0, qd, head_dim, q_norm->rope_weight(ctx), pe, q_norm->epsilon(), GGML_TYPE_F32);
+                ggml_tensor* fk = fq ? qkv_proj->forward_heads_rows(ctx, x, qd, kd, head_dim, k_norm->rope_weight(ctx), pe, k_norm->epsilon(), GGML_TYPE_F16) : nullptr;
+                ggml_tensor* fv = fk ? qkv_proj->forward_heads_rows(ctx, x, qd + kd, kd, head_dim, nullptr, nullptr, 0.f, GGML_TYPE_F16, v_scale) : nullptr;
+                ggml_tensor* out = fv ? ggml_flash_attn_ext(ctx->ggml_ctx, fq, fk, fv, nullptr, 1.f / sqrtf((float)head_dim), 0, 0) : nullptr;
+                if (out != nullptr && ggml_backend_supports_op(ctx->backend, out)) {
+                    ggml_prec_set_acc(out, GGML_PREC_F32);
+                    out = ggml_ext_scale(ctx->ggml_ctx, out, 1.f / v_scale);
+                    return out_proj->forward(ctx, ggml_reshape_3d(ctx->ggml_ctx, out, qd, n_token, 1));
+                }
+            }
 
             auto qkv = qkv_proj->forward(ctx, x);                                                                            // [N, n_token, (num_heads + num_kv_heads*2)*head_dim]
             qkv      = ggml_reshape_4d(ctx->ggml_ctx, qkv, head_dim, num_heads + num_kv_heads * 2, qkv->ne[1], qkv->ne[2]);  // [N, n_token, num_heads + num_kv_heads*2, head_dim]
@@ -315,6 +353,12 @@ namespace ZImage {
 
             if (sd_backend_is(ctx->backend, "Vulkan") || sd_backend_is(ctx->backend, "ROCm")) {
                 w2->set_force_prec_f32(true);
+            }
+
+            if (fused_enabled()) {
+                if (auto h = try_fused_swiglu(ctx, *w1, *w3, x)) {
+                    return w2->forward(ctx, h);
+                }
             }
 
             auto x1 = w1->forward(ctx, x);

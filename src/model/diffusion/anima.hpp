@@ -65,6 +65,16 @@ namespace Anima {
         return ggml_mul(ctx, x, gate);
     }
 
+    // hidden + gate * h. The fused op on backends that have it -- FLUX's, and the only form the
+    // HTP gets right here: its generic broadcast ADD of these chunk views renders black.
+    __STATIC_INLINE__ ggml_tensor* gated_residual(GGMLRunnerContext* ctx,
+                                                  ggml_tensor* hidden,
+                                                  ggml_tensor* h,
+                                                  ggml_tensor* gate) {
+        gate = ggml_reshape_3d(ctx->ggml_ctx, gate, gate->ne[0], 1, gate->ne[1]);  // [N, 1, C]
+        return Flux::gated_residual(ctx, hidden, h, gate);
+    }
+
     struct XEmbedder : public GGMLBlock {
     public:
         XEmbedder(int64_t in_dim, int64_t out_dim) {
@@ -213,6 +223,20 @@ namespace Anima {
             auto k_norm   = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
             auto out_proj = std::dynamic_pointer_cast<Linear>(blocks[out_proj_name]);
 
+            // nightmare (dit/129): self-attention's q, k and v in one op each, as MOSS's. NM_ANIMA_QKV_FUSED=0 builds them apart.
+            static const bool apart = [] {
+                const char* e = getenv("NM_ANIMA_QKV_FUSED");
+                return e != nullptr && atoi(e) == 0;
+            }();
+            if (!apart && pe_q != nullptr && pe_k != nullptr) {
+                ggml_tensor* fused = split_half_attention_fused(ctx, *q_proj, *k_proj, *v_proj, hidden_states, encoder_hidden_states,
+                                                                q_norm->rope_weight(ctx), k_norm->rope_weight(ctx), q_norm->epsilon(), pe_q, pe_k,
+                                                                head_dim, head_dim * num_heads);
+                if (fused != nullptr) {
+                    return out_proj->forward(ctx, fused);
+                }
+            }
+
             auto q = q_proj->forward(ctx, hidden_states);
             auto k = k_proj->forward(ctx, encoder_hidden_states);
             auto v = v_proj->forward(ctx, encoder_hidden_states);
@@ -225,9 +249,6 @@ namespace Anima {
             auto k4 = ggml_reshape_4d(ctx->ggml_ctx, k, head_dim, num_heads, L_k, N);  // [N, L_k, H, D]
             auto v4 = ggml_reshape_4d(ctx->ggml_ctx, v, head_dim, num_heads, L_k, N);  // [N, L_k, H, D]
 
-            q4 = q_norm->forward(ctx, q4);
-            k4 = k_norm->forward(ctx, k4);
-
             ggml_tensor* attn_out = nullptr;
             if (pe_q != nullptr || pe_k != nullptr) {
                 if (pe_q == nullptr) {
@@ -236,8 +257,14 @@ namespace Anima {
                 if (pe_k == nullptr) {
                     pe_k = pe_q;
                 }
-                auto q_rope = Rope::apply_rope(ctx, q4, pe_q, false);
-                auto k_rope = Rope::apply_rope(ctx, k4, pe_k, false);
+                // Fused on backends that have it (both or neither, so q and k share one
+                // channel order); the composed rms_norm + apply_rope everywhere else.
+                auto q_rope = q_norm->try_forward_rope(ctx, q4, pe_q, false);
+                auto k_rope = q_rope != nullptr ? k_norm->try_forward_rope(ctx, k4, pe_k, false) : nullptr;
+                if (q_rope == nullptr || k_rope == nullptr) {
+                    q_rope = Rope::apply_rope(ctx, q_norm->forward(ctx, q4), pe_q, false);
+                    k_rope = Rope::apply_rope(ctx, k_norm->forward(ctx, k4), pe_k, false);
+                }
                 attn_out    = ggml_ext_attention_ext(ctx,
                                                      q_rope,
                                                      k_rope,
@@ -247,6 +274,8 @@ namespace Anima {
                                                      true,
                                                      ctx->flash_attn_enabled);
             } else {
+                q4          = q_norm->forward(ctx, q4);
+                k4          = k_norm->forward(ctx, k4);
                 auto q_flat = ggml_reshape_3d(ctx->ggml_ctx, q4, head_dim * num_heads, L_q, N);
                 auto k_flat = ggml_reshape_3d(ctx->ggml_ctx, k4, head_dim * num_heads, L_k, N);
                 attn_out    = ggml_ext_attention_ext(ctx,
@@ -274,8 +303,21 @@ namespace Anima {
             auto layer1 = std::dynamic_pointer_cast<Linear>(blocks["layer1"]);
             auto layer2 = std::dynamic_pointer_cast<Linear>(blocks["layer2"]);
 
-            x = layer1->forward(ctx, x);
-            x = ggml_ext_gelu(ctx->ggml_ctx, x, true);
+            // nightmare (dit/129): GELU in the first layer's output stage. NM_ANIMA_FFN_FUSED=0 keeps the separate op.
+            static const bool apart = [] {
+                const char* e = getenv("NM_ANIMA_FFN_FUSED");
+                return e != nullptr && atoi(e) == 0;
+            }();
+            // nightmare (dit/135): with ggml's GELU, which the model was trained with. The NPU's own GELU op is x sigmoid(1.702 x),
+            // 1 % off: one step was 19 dB from the CPU's with it and 24 dB with this. NM_ANIMA_GELU_QUICK=1 is the old one.
+            static const bool quick = [] {
+                const char* e = getenv("NM_ANIMA_GELU_QUICK");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            ggml_tensor* h = apart ? nullptr : layer1->forward_fused(ctx, x, [&](ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale) {
+                return ggml_mul_mat_ex(ctx->ggml_ctx, w, x, nullptr, n_lora, down, up, scale, quick ? GGML_MUL_MAT_EX_GELU_QUICK : GGML_MUL_MAT_EX_GELU);
+            });
+            x = h != nullptr ? h : ggml_ext_gelu(ctx->ggml_ctx, layer1->forward(ctx, x), true);
             x = layer2->forward(ctx, x);
             return x;
         }
@@ -418,15 +460,15 @@ namespace Anima {
 
             auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb);
             auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe);
-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
+            hidden_states         = gated_residual(ctx, hidden_states, h, gate1);
 
             auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb);
             h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr);
-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate2));
+            hidden_states         = gated_residual(ctx, hidden_states, h, gate2);
 
             auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb);
             h                     = mlp->forward(ctx, normed3);
-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate3));
+            hidden_states         = gated_residual(ctx, hidden_states, h, gate3);
 
             return hidden_states;
         }

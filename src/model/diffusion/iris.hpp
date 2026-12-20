@@ -96,6 +96,14 @@ namespace Iris {
             auto q   = ggml_reshape_4d(c, qkv[0], dim / heads, heads, x->ne[1], x->ne[2]);
             auto k   = ggml_reshape_4d(c, qkv[1], dim / heads, heads, x->ne[1], x->ne[2]);
             auto v   = ggml_reshape_4d(c, qkv[2], dim / heads, heads, x->ne[1], x->ne[2]);
+            if (qk_norm && pe && x->ne[2] == 1 && !std::getenv("NM_IRIS_COMPOSED_ROPE")) {
+                auto qr = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"])->try_forward_rope(ctx, q, pe);
+                auto kr = qr ? std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"])->try_forward_rope(ctx, k, pe) : nullptr;
+                if (qr && kr) {
+                    auto out = ggml_ext_attention_ext(ctx, qr, kr, v, heads, mask, true, ctx->flash_attn_enabled);
+                    return std::dynamic_pointer_cast<Linear>(blocks["proj"])->forward(ctx, out);
+                }
+            }
             if (qk_norm) {
                 q = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"])->forward(ctx, q);
                 k = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"])->forward(ctx, k);
@@ -229,7 +237,27 @@ namespace Iris {
             q             = ggml_reshape_4d(c, q, config.head_dim, config.num_heads, h->ne[1], h->ne[2]);
             k             = ggml_reshape_4d(c, k, config.head_dim, config.kv_heads, h->ne[1], h->ne[2]);
             v             = ggml_reshape_4d(c, v, config.head_dim, config.kv_heads, h->ne[1], h->ne[2]);
-            return {norm(ctx, a + "q_norm" + suffix, q), norm(ctx, a + "k_norm" + suffix, k), v};
+            return {q, k, v};
+        }
+
+        // dit/037: normalize each stream with its own weights before joining the
+        // text and image positions. Choose one layout for both streams.
+        bool normalize_heads(GGMLRunnerContext* ctx, std::array<ggml_tensor*, 3>& heads,
+                             const std::string& suffix, ggml_tensor* pe) {
+            const std::string a = dual ? "attn." : "";
+            auto nq = std::dynamic_pointer_cast<RMSNorm>(blocks[a + "q_norm" + suffix]);
+            auto nk = std::dynamic_pointer_cast<RMSNorm>(blocks[a + "k_norm" + suffix]);
+            if (!pe) {
+                heads[0] = nq->forward(ctx, heads[0]);
+                heads[1] = nk->forward(ctx, heads[1]);
+                return true;
+            }
+            if (heads[0]->ne[3] != 1 || std::getenv("NM_IRIS_COMPOSED_ROPE")) return false;
+            auto q = nq->try_forward_rope(ctx, heads[0], pe);
+            auto k = q ? nk->try_forward_rope(ctx, heads[1], pe) : nullptr;
+            if (!q || !k) return false;
+            heads = {q, k, heads[2]};
+            return true;
         }
 
         ggml_tensor* finish(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* h, ggml_tensor* out, const std::vector<ggml_tensor*>& mods, const std::string& suffix) {
@@ -252,7 +280,13 @@ namespace Iris {
                 auto tokens = ggml_concat(c, y, x, 1);
                 auto h      = Pid::apply_adaln(c, norm(ctx, "norm1", tokens), mx[0], mx[1]);
                 auto qkv    = project(ctx, h, "");
-                auto out    = Rope::attention(ctx, qkv[0], qkv[1], qkv[2], pe, nullptr);
+                ggml_tensor* out = nullptr;
+                if (pe && normalize_heads(ctx, qkv, "", pe)) {
+                    out = ggml_ext_attention_ext(ctx, qkv[0], qkv[1], qkv[2], config.num_heads, nullptr, true, ctx->flash_attn_enabled);
+                } else {
+                    normalize_heads(ctx, qkv, "", nullptr);
+                    out = Rope::attention(ctx, qkv[0], qkv[1], qkv[2], pe, nullptr);
+                }
                 tokens      = finish(ctx, tokens, h, out, mx, "");
                 return {ggml_ext_slice(c, tokens, 1, nt, tokens->ne[1]), ggml_ext_slice(c, tokens, 1, 0, nt)};
             }
@@ -261,8 +295,25 @@ namespace Iris {
             auto hy  = Pid::apply_adaln(c, norm(ctx, "norm_y1", y), my[0], my[1]);
             auto qx  = project(ctx, hx, "_x");
             auto qy  = project(ctx, hy, "_y");
-            auto out = Rope::attention(ctx, ggml_concat(c, qy[0], qx[0], 2), ggml_concat(c, qy[1], qx[1], 2),
-                                       ggml_concat(c, qy[2], qx[2], 2), pe, nullptr);
+            ggml_tensor* out = nullptr;
+            if (pe && pe->ne[3] == nt + x->ne[1]) {
+                auto rows = [&](int64_t from, int64_t n) {
+                    return ggml_view_4d(c, pe, pe->ne[0], pe->ne[1], pe->ne[2], n,
+                                        pe->nb[1], pe->nb[2], pe->nb[3], from * pe->nb[3]);
+                };
+                auto rx = qx, ry = qy;
+                if (normalize_heads(ctx, ry, "_y", rows(0, nt)) &&
+                    normalize_heads(ctx, rx, "_x", rows(nt, x->ne[1]))) {
+                    out = ggml_ext_attention_ext(ctx, ggml_concat(c, ry[0], rx[0], 1), ggml_concat(c, ry[1], rx[1], 1),
+                                                 ggml_concat(c, ry[2], rx[2], 2), config.num_heads, nullptr, true, ctx->flash_attn_enabled);
+                }
+            }
+            if (!out) {
+                normalize_heads(ctx, qx, "_x", nullptr);
+                normalize_heads(ctx, qy, "_y", nullptr);
+                out = Rope::attention(ctx, ggml_concat(c, qy[0], qx[0], 2), ggml_concat(c, qy[1], qx[1], 2),
+                                      ggml_concat(c, qy[2], qx[2], 2), pe, nullptr);
+            }
             x        = finish(ctx, x, hx, ggml_ext_slice(c, out, 1, nt, out->ne[1]), mx, "_x");
             y        = finish(ctx, y, hy, ggml_ext_slice(c, out, 1, 0, nt), my, "_y");
             return {x, y};

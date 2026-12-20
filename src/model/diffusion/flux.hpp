@@ -237,6 +237,9 @@ namespace Flux {
             return x;
         }
 
+        ggml_tensor* weight() { return params["scale"]; }
+        float epsilon() const { return eps; }
+
         // Fused RMS norm + RoPE; nullptr when the backend has no kernel for it.
         ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
             if (ctx->backend == nullptr || !qknorm_rope_inputs_ok(x, params["scale"], pe)) {
@@ -254,8 +257,40 @@ namespace Flux {
         }
     };
 
+    // nightmare (dit/163): q, k and v of an attention out of their shared linear, in flash attention's layout, or false. NM_FLUX_FUSED=0
+    // builds every block from separate ops as before.
+    inline bool fused_enabled() {
+        static const bool on = [] { const char* e = getenv("NM_FLUX_FUSED"); return e == nullptr || strcmp(e, "0") != 0; }();
+        return on;
+    }
+
     struct QKNorm : public GGMLBlock {
     public:
+        bool qkv_fused(GGMLRunnerContext* ctx, Linear& linear, ggml_tensor* x, ggml_tensor* pe, int64_t head_dim, int64_t dim,
+                       ggml_tensor*& q, ggml_tensor*& k, ggml_tensor*& v) {
+            if (!fused_enabled() || !ctx->flash_attn_enabled || ctx->sage_attn_enabled || ctx->attn_scale > 0.f ||
+                ctx->backend == nullptr || pe == nullptr || pe->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(pe)) {
+                return false;
+            }
+            auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["query_norm"]);
+            auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["key_norm"]);
+            q           = linear.forward_heads_rows(ctx, x, 0, dim, head_dim, q_norm->weight(), pe, q_norm->epsilon(), GGML_TYPE_F32);
+            k           = q ? linear.forward_heads_rows(ctx, x, dim, dim, head_dim, k_norm->weight(), pe, k_norm->epsilon(), GGML_TYPE_F16) : nullptr;
+            v           = k ? linear.forward_heads_rows(ctx, x, 2 * dim, dim, head_dim, nullptr, nullptr, 0.f, GGML_TYPE_F16) : nullptr;
+            return v != nullptr;
+        }
+
+        // [dim, tokens, 1], or nullptr
+        static ggml_tensor* attend(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v) {
+            ggml_tensor* out = ggml_flash_attn_ext(ctx->ggml_ctx, q, k, v, nullptr, 1.f / sqrtf((float)q->ne[0]), 0, 0);
+            if (!ggml_backend_supports_op(ctx->backend, out)) {
+                return nullptr;
+            }
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            return ggml_reshape_3d(ctx->ggml_ctx, out, q->ne[0] * q->ne[2], q->ne[1], 1);
+        }
+
         QKNorm(int64_t dim) {
             blocks["query_norm"] = std::shared_ptr<GGMLBlock>(new RMSNorm(dim));
             blocks["key_norm"]   = std::shared_ptr<GGMLBlock>(new RMSNorm(dim));
@@ -346,6 +381,12 @@ namespace Flux {
             return {q, k, v};
         }
 
+        bool pre_attention_fused(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, ggml_tensor*& q, ggml_tensor*& k, ggml_tensor*& v) {
+            auto qkv_proj = std::dynamic_pointer_cast<Linear>(blocks["qkv"]);
+            auto norm     = std::dynamic_pointer_cast<QKNorm>(blocks["norm"]);
+            return norm->qkv_fused(ctx, *qkv_proj, x, pe, x->ne[0] / num_heads, x->ne[0], q, k, v);
+        }
+
         ggml_tensor* post_attention(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto proj = std::dynamic_pointer_cast<Linear>(blocks["proj"]);
 
@@ -400,6 +441,12 @@ namespace Flux {
             auto mlp_0 = std::dynamic_pointer_cast<Linear>(blocks["0"]);
             auto mlp_2 = std::dynamic_pointer_cast<Linear>(blocks["2"]);
 
+            if (use_mlp_silu_act && fused_enabled()) {  // nightmare (dit/163)
+                ggml_tensor* h = mlp_0->forward_swiglu_rows(ctx, x, 0, mlp_2->in_dim(), true);
+                if (h != nullptr) {
+                    return mlp_2->forward(ctx, h);
+                }
+            }
             x = mlp_0->forward(ctx, x);
             if (use_mlp_silu_act) {
                 x = silu_act(ctx, x);
@@ -737,40 +784,50 @@ namespace Flux {
             bool img_roped     = false;
             auto img_modulated = img_norm1->forward(ctx, img);
             img_modulated      = Flux::modulate(ctx, img_modulated, img_mod1.shift, img_mod1.scale);
-            auto img_qkv       = img_attn->pre_attention(ctx, img_modulated, img_pe, &img_roped);  // q,k,v: [N, n_img_token, n_head, d_head]
-            auto img_q         = img_qkv[0];
-            auto img_k         = img_qkv[1];
-            auto img_v         = img_qkv[2];
-
             // prepare txt for attention
             bool txt_roped     = false;
             auto txt_modulated = txt_norm1->forward(ctx, txt);
             txt_modulated      = Flux::modulate(ctx, txt_modulated, txt_mod1.shift, txt_mod1.scale);
-            auto txt_qkv       = txt_attn->pre_attention(ctx, txt_modulated, txt_pe, &txt_roped);  // q,k,v: [N, n_txt_token, n_head, d_head]
-            auto txt_q         = txt_qkv[0];
-            auto txt_k         = txt_qkv[1];
-            auto txt_v         = txt_qkv[2];
-
-            // run actual attention
+            // nightmare (dit/163): both streams' q, k and v out of the fused linears, joined along the tokens
             ggml_tensor* attn = nullptr;
-            if (img_roped || txt_roped) {
-                if (!img_roped) {
-                    img_q = Rope::apply_rope(ctx, img_q, img_pe);
-                    img_k = Rope::apply_rope(ctx, img_k, img_pe);
+            {
+                ggml_tensor *tq, *tk, *tv, *iq, *ik, *iv;
+                if (mask == nullptr && txt_attn->pre_attention_fused(ctx, txt_modulated, txt_pe, tq, tk, tv) &&
+                    img_attn->pre_attention_fused(ctx, img_modulated, img_pe, iq, ik, iv)) {
+                    attn = QKNorm::attend(ctx, ggml_concat(ctx->ggml_ctx, tq, iq, 1), ggml_concat(ctx->ggml_ctx, tk, ik, 1), ggml_concat(ctx->ggml_ctx, tv, iv, 1));
                 }
-                if (!txt_roped) {
-                    txt_q = Rope::apply_rope(ctx, txt_q, txt_pe);
-                    txt_k = Rope::apply_rope(ctx, txt_k, txt_pe);
+            }
+            if (attn == nullptr) {
+                auto img_qkv       = img_attn->pre_attention(ctx, img_modulated, img_pe, &img_roped);  // q,k,v: [N, n_img_token, n_head, d_head]
+                auto img_q         = img_qkv[0];
+                auto img_k         = img_qkv[1];
+                auto img_v         = img_qkv[2];
+
+                auto txt_qkv       = txt_attn->pre_attention(ctx, txt_modulated, txt_pe, &txt_roped);  // q,k,v: [N, n_txt_token, n_head, d_head]
+                auto txt_q         = txt_qkv[0];
+                auto txt_k         = txt_qkv[1];
+                auto txt_v         = txt_qkv[2];
+
+                // run actual attention
+                if (img_roped || txt_roped) {
+                    if (!img_roped) {
+                        img_q = Rope::apply_rope(ctx, img_q, img_pe);
+                        img_k = Rope::apply_rope(ctx, img_k, img_pe);
+                    }
+                    if (!txt_roped) {
+                        txt_q = Rope::apply_rope(ctx, txt_q, txt_pe);
+                        txt_k = Rope::apply_rope(ctx, txt_k, txt_pe);
+                    }
+                    auto q = ggml_concat(ctx->ggml_ctx, txt_q, img_q, 1);  // [N*n_head, n_txt_token + n_img_token, d_head]
+                    auto k = ggml_concat(ctx->ggml_ctx, txt_k, img_k, 1);  // [N*n_head, n_txt_token + n_img_token, d_head]
+                    auto v = ggml_concat(ctx->ggml_ctx, txt_v, img_v, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
+                    attn   = ggml_ext_attention_ext(ctx, q, k, v, img_attn->num_heads, mask, true, ctx->flash_attn_enabled);
+                } else {
+                    auto q = ggml_concat(ctx->ggml_ctx, txt_q, img_q, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
+                    auto k = ggml_concat(ctx->ggml_ctx, txt_k, img_k, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
+                    auto v = ggml_concat(ctx->ggml_ctx, txt_v, img_v, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
+                    attn   = Rope::attention(ctx, q, k, v, pe, mask);      // [N, n_txt_token + n_img_token, n_head*d_head]
                 }
-                auto q = ggml_concat(ctx->ggml_ctx, txt_q, img_q, 1);  // [N*n_head, n_txt_token + n_img_token, d_head]
-                auto k = ggml_concat(ctx->ggml_ctx, txt_k, img_k, 1);  // [N*n_head, n_txt_token + n_img_token, d_head]
-                auto v = ggml_concat(ctx->ggml_ctx, txt_v, img_v, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
-                attn   = ggml_ext_attention_ext(ctx, q, k, v, img_attn->num_heads, mask, true, ctx->flash_attn_enabled);
-            } else {
-                auto q = ggml_concat(ctx->ggml_ctx, txt_q, img_q, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
-                auto k = ggml_concat(ctx->ggml_ctx, txt_k, img_k, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
-                auto v = ggml_concat(ctx->ggml_ctx, txt_v, img_v, 2);  // [N, n_txt_token + n_img_token, n_head, d_head]
-                attn   = Rope::attention(ctx, q, k, v, pe, mask);      // [N, n_txt_token + n_img_token, n_head*d_head]
             }
             auto txt_attn_out = ggml_view_3d(ctx->ggml_ctx,
                                              attn,
@@ -906,6 +963,21 @@ namespace Flux {
             std::vector<Chunk> chunks;
             for (const auto& [start, len] : spans) {
                 auto x_mod        = Flux::modulate(ctx, pre_norm->forward(ctx, token_slice(ctx, x, start, len)), mod.shift, mod.scale);
+                auto pe_chunk     = ggml_view_4d(c, pe, pe->ne[0], pe->ne[1], pe->ne[2], len,
+                                                 pe->nb[1], pe->nb[2], pe->nb[3], start * pe->nb[3]);
+                ggml_tensor *fq, *fk, *fv;
+                if (kv_type == GGML_TYPE_F16 && (use_yak_mlp || use_mlp_silu_act) &&
+                    norm->qkv_fused(ctx, *linear1, x_mod, pe_chunk, hd, hidden_size, fq, fk, fv)) {
+                    auto f_mlp = linear1->forward_swiglu_rows(ctx, x_mod, 3 * hidden_size, mlp_hidden_dim, !use_yak_mlp);
+                    if (!f_mlp) {
+                        f_mlp = linear1->forward_plain_rows(ctx, x_mod, 3 * hidden_size, 2 * mlp_hidden_dim);
+                        if (f_mlp) f_mlp = silu_act(ctx, f_mlp, !use_yak_mlp);
+                    }
+                    if (f_mlp) {
+                        chunks.push_back({fq, fk, fv, f_mlp});
+                        continue;
+                    }
+                }
                 auto qkv_mlp      = linear1->forward(ctx, x_mod);
                 auto q            = ggml_view_4d(c, qkv_mlp, hd, num_heads, len, qkv_mlp->ne[2],
                                                  qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], 0);
@@ -913,8 +985,6 @@ namespace Flux {
                                                  qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], qkv_mlp->nb[0] * hidden_size);
                 auto v            = ggml_view_4d(c, qkv_mlp, hd, num_heads, len, qkv_mlp->ne[2],
                                                  qkv_mlp->nb[0] * hd, qkv_mlp->nb[1], qkv_mlp->nb[2], qkv_mlp->nb[0] * 2 * hidden_size);
-                auto pe_chunk     = ggml_view_4d(c, pe, pe->ne[0], pe->ne[1], pe->ne[2], len,
-                                                 pe->nb[1], pe->nb[2], pe->nb[3], start * pe->nb[3]);
                 if (!norm->try_norm_rope(ctx, &q, &k, pe_chunk)) {
                     q = Rope::apply_rope(ctx, norm->query_norm(ctx, q), pe_chunk);
                     k = Rope::apply_rope(ctx, norm->key_norm(ctx, k), pe_chunk);
@@ -997,9 +1067,24 @@ namespace Flux {
                 }
             }
             auto x_mod   = Flux::modulate(ctx, pre_norm->forward(ctx, x), mod.shift, mod.scale);
-            auto qkv_mlp = linear1->forward(ctx, x_mod);  // [N, n_token, hidden_size * 3 + mlp_hidden_dim*mlp_mult_factor]
-
             int64_t head_dim = hidden_size / num_heads;
+
+            // nightmare (dit/163): q, k, v and the MLP's SwiGLU straight from slices of linear1: its [27648, tokens] f32 rows (Klein
+            // 4B) are never written, nor read back by the norms, the ropes, the casts and the SwiGLU
+            if (mask == nullptr && (use_yak_mlp || use_mlp_silu_act)) {
+                ggml_tensor *fq, *fk, *fv;
+                ggml_tensor* f_attn = norm->qkv_fused(ctx, *linear1, x_mod, pe, head_dim, hidden_size, fq, fk, fv) ? QKNorm::attend(ctx, fq, fk, fv) : nullptr;
+                ggml_tensor* f_mlp  = f_attn ? linear1->forward_swiglu_rows(ctx, x_mod, 3 * hidden_size, mlp_hidden_dim, !use_yak_mlp) : nullptr;
+                if (f_attn != nullptr && f_mlp == nullptr) {  // dit/165: a LoRA on linear1: q, k and v stay fused, the MLP's rows apart
+                    f_mlp = linear1->forward_plain_rows(ctx, x_mod, 3 * hidden_size, 2 * mlp_hidden_dim);
+                    f_mlp = f_mlp ? ggml_ext_silu_act(ctx->ggml_ctx, f_mlp, !use_yak_mlp) : nullptr;
+                }
+                if (f_mlp != nullptr) {
+                    return Flux::gated_residual(ctx, x, linear2->forward_segmented(ctx, f_attn, f_mlp), mod.gate);
+                }
+            }
+
+            auto qkv_mlp = linear1->forward(ctx, x_mod);  // [N, n_token, hidden_size * 3 + mlp_hidden_dim*mlp_mult_factor]
 
             auto q = ggml_view_4d(ctx->ggml_ctx, qkv_mlp, head_dim, num_heads, qkv_mlp->ne[1], qkv_mlp->ne[2],
                                   qkv_mlp->nb[0] * head_dim, qkv_mlp->nb[1], qkv_mlp->nb[2], 0);

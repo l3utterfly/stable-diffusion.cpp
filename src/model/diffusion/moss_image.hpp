@@ -127,33 +127,74 @@ namespace MOSSImage {
             blocks["proj.ffn_down"]    = std::make_shared<Linear>(config.ffn_dim, config.dim, false);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod) {
-            auto c      = ctx->ggml_ctx;
-            auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
-            auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
-            auto part   = [&](int i) { return mod[i]; };
-            auto y      = norm("norm1", x);
-            y           = ggml_ext_modulate(ctx, y, part(0), part(1));
-            auto qkv    = linear("proj.qkv", y);
-            auto split  = [&](int i) {
-                return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2],
-                                    config.head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * config.dim * qkv->nb[0]);
+        // Nightmare Mobile dit/119,121,122,176. Layla joins the Q/K/V weights
+        // at load time, so use complete output-tile ranges of the same matrix.
+        ggml_tensor* attend(GGMLRunnerContext* ctx, ggml_tensor* y, ggml_tensor* pe, bool import_fused) {
+            auto c = ctx->ggml_ctx;
+            auto proj = std::static_pointer_cast<Linear>(blocks["proj.qkv"]);
+            auto qn = std::static_pointer_cast<RMSNorm>(blocks["q_norm"]);
+            auto kn = std::static_pointer_cast<RMSNorm>(blocks["k_norm"]);
+            const auto d = config.dim;
+            const auto hd = config.head_dim;
+            const bool htp = import_fused && sd_backend_is(ctx->backend, "HTP");
+            static const char* fused = std::getenv("NM_MOSS_QKV_FUSED");
+            if (htp && ctx->flash_attn_enabled && !ctx->sage_attn_enabled && ctx->attn_scale <= 0.f && pe && !std::getenv("NM_MOSS_COMPOSED_ROPE") &&
+                (!fused || std::atoi(fused) != 0)) {
+                auto heads = [&](int i, ggml_tensor* norm, ggml_type type) {
+                    return proj->forward_heads_rows(ctx, y, i * d, d, hd, norm, norm ? pe : nullptr,
+                                                    qn->epsilon(), type, 1.f, true, true);
+                };
+                auto q = heads(0, qn->rope_weight(ctx), GGML_TYPE_F32);
+                auto k = q ? heads(1, kn->rope_weight(ctx), GGML_TYPE_F16) : nullptr;
+                auto v = k ? heads(2, nullptr, GGML_TYPE_F16) : nullptr;
+                if (v) {
+                    if (auto out = attend_heads(ctx, q, k, v, hd, d)) return out;
+                }
+            }
+            ggml_tensor* apart[3] = {};
+            bool separate = htp && proj->has_joined_lora(ctx);
+            for (int i = 0; i < 3 && separate; ++i) {
+                apart[i] = proj->forward_plain_rows(ctx, y, i * d, d, true);
+                separate = apart[i] != nullptr;
+            }
+            auto qkv = separate ? nullptr : proj->forward(ctx, y);
+            auto split = [&](int i) {
+                if (separate) return ggml_reshape_4d(c, apart[i], hd, d / hd, y->ne[1], y->ne[2]);
+                return ggml_view_4d(c, qkv, hd, d / hd, y->ne[1], y->ne[2],
+                                    hd * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * d * qkv->nb[0]);
             };
             auto q = split(0);
             auto k = split(1);
             auto v = split(2);
-            y = attention(ctx, *std::static_pointer_cast<RMSNorm>(blocks["q_norm"]),
-                          *std::static_pointer_cast<RMSNorm>(blocks["k_norm"]), q, k, v, pe);
-            y            = linear("proj.o", y);
-            y            = ggml_mul(c, y, part(2));
-            x            = ggml_add(c, x, y);
-            y            = norm("norm2", x);
-            y            = ggml_ext_modulate(ctx, y, part(3), part(4));
-            auto up_gate = linear("proj.ffn_up_gate", y);
-            y            = ggml_ext_situ(ctx, up_gate);
-            y            = linear("proj.ffn_down", y);
-            y            = ggml_mul(c, y, part(5));
-            return ggml_add(c, x, y);
+            return attention(ctx, *qn, *kn, q, k, v, pe);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod) {
+            auto c      = ctx->ggml_ctx;
+            auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+            auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
+            auto gated = [&](ggml_tensor* base, ggml_tensor* branch, ggml_tensor* gate) {
+                if (sd_backend_is(ctx->backend, "HTP") && base->type == GGML_TYPE_F32 &&
+                    branch->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(base, branch) && gate->ne[0] == base->ne[0] && gate->ne[1] == 1 &&
+                    ggml_can_repeat(gate, base)) {
+                    auto out = ggml_gated_residual(c, base, branch, gate, base->ne[1], nullptr);
+                    if (ggml_backend_supports_op(ctx->backend, out)) return out;
+                }
+                return ggml_add(c, base, ggml_mul(c, branch, gate));
+            };
+            static const char* imports = std::getenv("NM_MOSS_IMPORT_FUSED");
+            static const char* ffn = std::getenv("NM_MOSS_FFN_FUSED");
+            const bool import_fused = !imports || std::atoi(imports) != 0;
+            auto y = ggml_ext_modulate(ctx, norm("norm1", x), mod[0], mod[1]);
+            y = attend(ctx, y, pe, import_fused);
+            x = gated(x, linear("proj.o", y), mod[2]);
+            y = ggml_ext_modulate(ctx, norm("norm2", x), mod[3], mod[4]);
+            auto up_gate = std::static_pointer_cast<Linear>(blocks["proj.ffn_up_gate"]);
+            auto hidden = (!ffn || std::atoi(ffn)) && (import_fused || !up_gate->weight_scale())
+                              ? up_gate->forward_situ(ctx, y) : nullptr;
+            y = hidden ? hidden : ggml_ext_situ(ctx, up_gate->forward(ctx, y));
+            return gated(x, linear("proj.ffn_down", y), mod[5]);
         }
     };
 

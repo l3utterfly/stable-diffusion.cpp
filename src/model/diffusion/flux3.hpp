@@ -74,7 +74,10 @@ namespace Flux3 {
         }
 
         ggml_tensor* linear(GGMLRunnerContext* ctx, const std::string& name, ggml_tensor* x) {
-            return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
+            auto layer = std::dynamic_pointer_cast<Linear>(blocks[name]);
+            // dit/045: bound FP16 intermediates on HTP.
+            if (name == "mlp_out") layer->set_scale(sd_backend_is(ctx->backend, "HTP") ? 1.f / 32.f : 1.f);
+            return layer->forward(ctx, x);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<Flux::ModulationOut>& mods, const std::vector<int64_t>& lengths) {
@@ -204,7 +207,9 @@ namespace Flux3 {
                 auto early       = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
                 single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
                 lengths.push_back(inputs[m]->ne[1]);
-                auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
+                auto input = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode]);
+                if (mode == "txt") input->set_scale(sd_backend_is(ctx->backend, "HTP") ? 1.f / 32.f : 1.f);
+                auto h = input->forward(ctx, inputs[m]);
                 auto mode_pe           = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);
                 const std::string base = mode == "txt" ? "txt_mode_blocks." : "content_mode_blocks." + mode + ".";
                 for (int i = 0; i < config.depth; ++i) {

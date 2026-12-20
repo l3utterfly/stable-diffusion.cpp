@@ -52,6 +52,25 @@ namespace MiniMaxH3VAE {
             x                = reflect_pad(x, 0, std::get<2>(temporal_padding));
             x                = reflect_pad(x, 1, std::get<1>(temporal_padding));
             int temporal_pad = std::get<0>(temporal_padding) * 2;
+            // dit/079: one frame behind causal zero padding only needs the
+            // last time slice. Crop the convolution's zero-padded border.
+            const int kd = std::get<0>(kernel_size);
+            const int ph = std::get<1>(temporal_padding), pw = std::get<2>(temporal_padding);
+            if (sd_backend_is(ctx->backend, "HTP") && x->ne[2] == 1 && temporal_pad == kd - 1 && x->ne[3] == in_channels &&
+                ctx->weight_adapter == nullptr && stride == std::make_tuple(1, 1, 1) &&
+                dilation == std::make_tuple(1, 1, 1) && ph == (std::get<1>(kernel_size) - 1) / 2 &&
+                pw == (std::get<2>(kernel_size) - 1) / 2) {
+                ggml_tensor* out = ggml_conv_3d_causal(ctx->ggml_ctx, params["weight"], x, bias ? params["bias"] : nullptr,
+                                                       (int)in_channels, 1, 1, pw, ph, 1, 1);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    if (pw > 0 || ph > 0) {
+                        out = ggml_cont(ctx->ggml_ctx, ggml_view_4d(ctx->ggml_ctx, out, out->ne[0] - 2 * pw, out->ne[1] - 2 * ph,
+                                                                    out->ne[2], out->ne[3], out->nb[1], out->nb[2], out->nb[3],
+                                                                    ph * out->nb[1] + pw * out->nb[0]));
+                    }
+                    return out;
+                }
+            }
             if (temporal_pad > 0) {
                 x = ggml_ext_pad_ext(ctx->ggml_ctx,
                                      ctx->backend,
@@ -288,6 +307,17 @@ namespace MiniMaxH3VAE {
                                                   num_head,
                                                   sequence,
                                                   batch_size);
+            if (pe && pe->ne[2] == head_dim / 2) {
+                auto* ones = ggml_ext_ones(ctx->ggml_ctx, head_dim, 1, 1, 1);
+                auto* qr = try_partial_norm_rope(ctx, ones, 1e-5f, q, pe, 48);
+                auto* kr = qr ? try_partial_norm_rope(ctx, ones, 1e-5f, k, pe, 48) : nullptr;
+                if (qr && kr) {
+                    auto* out = ggml_ext_attention_ext(ctx, qr, kr, v, num_head, nullptr, true, true);
+                    return to_out->forward(ctx, out);
+                }
+                pe = ggml_cont(ctx->ggml_ctx, ggml_view_4d(ctx->ggml_ctx, pe, 2, 2, 24, pe->ne[3],
+                                                          pe->nb[1], pe->nb[2], pe->nb[3], 0));
+            }
             q                   = ggml_rms_norm(ctx->ggml_ctx, q, 1e-5f);
             k                   = ggml_rms_norm(ctx->ggml_ctx, k, 1e-5f);
             q                   = apply_partial_rope(ctx, q, pe);
@@ -299,7 +329,7 @@ namespace MiniMaxH3VAE {
                                                          num_head,
                                                          nullptr,
                                                          true,
-                                                         ctx->flash_attn_enabled);
+                                                         ctx->flash_attn_enabled || sd_backend_is(ctx->backend, "HTP"));
             return to_out->forward(ctx, out);
         }
     };
@@ -768,6 +798,16 @@ namespace MiniMaxH3VAE {
                                          1,
                                          100.f,
                                          std::vector<int>{16, 16, 16});
+            if (sd_backend_is(runtime_backend, "HTP") && !std::getenv("NM_H3_COMPOSED_ROPE")) {
+                constexpr size_t pairs = 24, padded = DecoderAttention::head_dim / 2;
+                std::vector<float> table(4 * padded * ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    auto* row = table.data() + 4 * padded * i;
+                    std::copy_n(values.data() + 4 * pairs * i, 4 * pairs, row);
+                    for (size_t j = pairs; j < padded; ++j) row[4 * j] = row[4 * j + 3] = 1.f;
+                }
+                return sd::Tensor<float>({2, 2, static_cast<int64_t>(padded), static_cast<int64_t>(ids.size())}, std::move(table));
+            }
             return sd::Tensor<float>({2,
                                       2,
                                       24,

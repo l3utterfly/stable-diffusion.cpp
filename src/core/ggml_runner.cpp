@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <map>
 #include <thread>
@@ -506,7 +507,7 @@ void GGMLRunner::runner_end() {
             if (parameter != nullptr)
                 tensors.push_back(parameter);
         }
-        manager->evict_compute_backend_params(tensors);
+        manager->finish_runner_params(tensors);
         manager->remove_runtime_owner(reinterpret_cast<uintptr_t>(this));
     }
     sd_backend_clear_buffer_cache(runtime_backend);
@@ -808,7 +809,7 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::f
             }
         },
         &before_compute);
-    const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+    auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
     ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
 #else
     on_before_compute();
@@ -817,8 +818,31 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::f
     sd_trace_stage(get_desc().c_str(), "scheduler-compute.returned");
     workspace_.synchronize();
     sd_trace_stage(get_desc().c_str(), "scheduler-synchronize.end");
+#ifndef SD_USE_UPSTREAM_GGML
+    // A queued HTP failure can arrive on the final synchronization.
+    for (int i = 0; status == GGML_STATUS_SUCCESS && i < ggml_backend_sched_get_n_backends(scheduler); ++i) {
+        status = ggml_backend_get_status(ggml_backend_sched_get_backend(scheduler, i));
+    }
+#endif
     if (status != GGML_STATUS_SUCCESS) {
         last_compute_status_ = status;
+#ifndef SD_USE_UPSTREAM_GGML
+        // Query the backend even when compute_async failed synchronously.
+        // The regular ggml status doesn't say which HTP resource failed.
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(scheduler); ++i) {
+            auto backend = ggml_backend_sched_get_backend(scheduler, i);
+            auto device  = ggml_backend_get_device(backend);
+            auto reg     = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+            if (!reg) continue;
+            using FailureReason = const char* (*)(ggml_backend_t);
+            auto reason = reinterpret_cast<FailureReason>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_failure_reason"));
+            if (const char* detail = reason ? reason(backend) : nullptr) {
+                LOG_ERROR("HTP execution failed (%s)", detail);
+                break;
+            }
+        }
+#endif
         LOG_ERROR("%s compute failed: %s", get_desc().c_str(), ggml_status_to_string(status));
         return false;
     }
@@ -934,6 +958,22 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         }
     };
     std::optional<Tensor<float>> output = Tensor<float>();
+    // nightmare (dit/150): where a streamed compute spends its time, one line a step. `stall` is the NPU idle because
+    // the next segment's weights were still loading after this one finished; `weights` a load nothing overlapped.
+    enum { T_BIND, T_MEASURE, T_WEIGHTS, T_ALLOC, T_RESERVE, T_EXEC, T_STALL, T_CAPTURE, T_LOAD, T_N };
+    int64_t seg_us[T_N] = {};
+    int preloads        = 0;
+    const int64_t seg_t0 = ggml_time_us();
+    int64_t seg_tq       = seg_t0;
+    auto lap             = [&](int i) { const int64_t n = ggml_time_us(); seg_us[i] += n - seg_tq; seg_tq = n; };
+    // The release runtime omits verbose placement logs. Diagnostics need
+    // evidence that this runner really submitted a split to its backend,
+    // even when the graph also contains CPU fallback nodes.
+    bool submitted = false;
+    auto before_compute = [&]() {
+        submitted = true;
+        weights.submit_next();
+    };
     for (size_t index = 0; index < plan.segments.size(); ++index) {
         const auto& segment = plan.segments[index];
         const bool last     = index + 1 == plan.segments.size();
@@ -967,6 +1007,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
             }
         } segment_cleanup{*this, weights, bindings, segment_context};
 
+        lap(T_BIND);
         std::unordered_set<const ggml_tensor*> cache_outputs;
         if (segmented) {
             for (int output_index : segment.output_node_indices) {
@@ -1000,11 +1041,13 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
             }
             return ready;
         };
+        lap(T_MEASURE);
         sd_trace_stage(get_desc().c_str(), "weights-prepare.begin");
         if (!weights.segment_start(index, ensure_capacity)) {
             return fail_segment("weight preparation");
         }
         sd_trace_stage(get_desc().c_str(), "weights-prepare.end");
+        lap(T_WEIGHTS);
         // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
         if (!workspace_.prepare(measurement)) {
             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
@@ -1045,21 +1088,39 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         LOG_DEBUG("%s executing segment %zu/%zu: %s", get_desc().c_str(),
                   index + 1, plan.segments.size(), segment.group_name.c_str());
         bool executed = false;
-        if (!last && !prefetch_requests.empty() && weights.can_preload_next(index)) {
+        lap(T_ALLOC);
+        const bool preload = !last && !prefetch_requests.empty() && weights.can_preload_next(index) &&
+                             weights.reserve_next(index, prefetch_requests.front());
+        lap(T_RESERVE);
+        if (preload) {
+            int64_t exec_end = 0;
             // Synchronous weight loads would otherwise leave the device idle between segments.
             std::thread worker([&]() {
                 try {
-                    executed = execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); });
+                    executed = execute_segment(segment_graph, n_threads, before_compute);
                 } catch (...) {
                     executed = false;
                 }
+                exec_end = ggml_time_us();
             });
             sd_trace_stage(get_desc().c_str(), "weights-preload.begin");
-            const bool preloaded = weights.preload_next(index, prefetch_requests.front());
+            bool preloaded = false;
+            try {
+                preloaded = weights.preload_next(index);
+            } catch (...) {
+                LOG_WARN("segment preload failed, retrying at next segment");
+            }
+            const int64_t load_end = ggml_time_us();
             sd_trace_stage(get_desc().c_str(), preloaded ? "weights-preload.end" : "weights-preload.failed");
             worker.join();
+            ++preloads;
+            seg_us[T_LOAD] += load_end - seg_tq;
+            seg_us[T_EXEC] += exec_end - seg_tq;
+            seg_tq = exec_end;
+            lap(T_STALL);
         } else {
-            executed = execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); });
+            executed = execute_segment(segment_graph, n_threads, before_compute);
+            lap(T_EXEC);
         }
         if (!executed) {
             return fail_segment("execution");
@@ -1091,6 +1152,19 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         }
         // Final outputs and their callbacks may still be views of consumed cuts.
         cut_cache_.prune(segment.future_cut_names);
+        lap(T_CAPTURE);
+    }
+#ifndef SD_USE_UPSTREAM_GGML
+    static const bool report_htp = std::getenv("SD_REPORT_HTP_EXECUTION") != nullptr;
+    if (report_htp && submitted && sd_backend_is(runtime_backend, "HTP")) {
+        LOG_INFO("%s completed graph on %s", get_desc().c_str(), ggml_backend_name(runtime_backend));
+    }
+#endif
+    if (segmented) {
+        LOG_VERBOSE("%s streamed step %.2fs: exec %.2f, stall %.2f, weights %.2f, reserve %.2f, capture %.2f, alloc %.2f, measure %.2f, bind %.2f; %d loads overlapped, %.2fs",
+                 get_desc().c_str(), (ggml_time_us() - seg_t0) / 1e6, seg_us[T_EXEC] / 1e6, seg_us[T_STALL] / 1e6,
+                 seg_us[T_WEIGHTS] / 1e6, seg_us[T_RESERVE] / 1e6, seg_us[T_CAPTURE] / 1e6, seg_us[T_ALLOC] / 1e6, seg_us[T_MEASURE] / 1e6,
+                 seg_us[T_BIND] / 1e6, preloads, seg_us[T_LOAD] / 1e6);
     }
     if (segments_changed || peak_compute_bytes != logged_compute_bytes_) {
         for (const auto& entry : peak_compute_bytes) {

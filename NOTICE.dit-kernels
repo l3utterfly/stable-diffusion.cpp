@@ -1,0 +1,18 @@
+DiT engine changes adapted from Nightmare Mobile
+Copyright (c) 2026 Abraham Paul Jaison
+
+https://github.com/AbrahamPaulJ/nightmare-mobile/tree/4f93efc1875da60e206b541141cb070bc98c7847/backend-patches/dit
+
+Adapted the projection, attention and LoRA graphs, Wan patch projection,
+VAE paths, model loading, parameter streaming and memory reuse for this
+fork's models and backend scheduler. See NOTICE.wan for earlier Wan work
+and ggml/NOTICE.dit-kernels for the kernels.
+
+Real-ESRGAN x2/x1 support (087) incorporates work from Fancy AI
+(Apache-2.0), https://github.com/Mr-J-369/Fancy-Ai .
+
+Upstream publishes its contributions under CC BY-NC 4.0.
+https://creativecommons.org/licenses/by-nc/4.0/
+https://github.com/AbrahamPaulJ/nightmare-mobile/blob/4f93efc1875da60e206b541141cb070bc98c7847/NOTICE
+Separate permissions from the author are independent of this notice.
+Pre-existing code retains its own copyright and license.

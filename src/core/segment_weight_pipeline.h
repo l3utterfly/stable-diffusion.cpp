@@ -68,7 +68,8 @@ namespace sd {
         bool can_preload_next(size_t segment_index);
         // Loads and pins the next segment's weights on the calling thread. Best
         // effort: on failure segment_start loads them as before.
-        bool preload_next(size_t segment_index, const DeviceMemoryRequest& request);
+        bool reserve_next(size_t segment_index, const DeviceMemoryRequest& request);
+        bool preload_next(size_t segment_index);
     };
 }
 

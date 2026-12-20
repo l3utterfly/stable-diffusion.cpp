@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "ggml-backend.h"
 
@@ -22,7 +23,11 @@ namespace sd {
         static std::unique_ptr<CachedTensor> copy(ggml_backend_t backend,
                                                   const std::string& name,
                                                   ggml_tensor* source,
-                                                  ggml_status& status);
+                                                  ggml_status& status,
+                                                  std::vector<std::unique_ptr<CachedTensor>>& spares);
+        // nightmare (dit/064): true when this entry can take `source` in place (same type, shape, strides).
+        bool fits(const ggml_tensor* source) const;
+        void fill(ggml_tensor* source);
     };
     using CachedTensors = std::map<std::string, std::unique_ptr<CachedTensor>>;
 
@@ -31,6 +36,10 @@ namespace sd {
         CachedTensors committed_;
         CachedTensors pending_;
         std::map<std::string, ggml_tensor*> outputs_;
+        // nightmare (dit/064): entries replaced at the last graph_end, for this graph's captures of the same shape
+        // (a streaming runner rewrites the same slots every call: FlashVSR's K/V slices, 60 a chunk). Unused ones are
+        // freed at the next graph_end, so the peak stays what it was.
+        std::vector<std::unique_ptr<CachedTensor>> spare_;
 
     public:
         explicit RunnerCache(ggml_backend_t backend)
@@ -52,6 +61,10 @@ namespace sd {
     class GraphCutTensorCache {
         ggml_backend_t backend_;
         CachedTensors tensors_;
+        // nightmare (dit/064): pruned entries kept for the next capture of the same shape. A streamed DiT captures
+        // every segment's output, the same shape each time; a fresh entry was a new backend buffer (on Hexagon an
+        // rpcmem allocation and a DSP mapping) and the pruned one was freed.
+        std::vector<std::unique_ptr<CachedTensor>> spare_;
 
     public:
         explicit GraphCutTensorCache(ggml_backend_t backend)
@@ -64,7 +77,10 @@ namespace sd {
         bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs);
         ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
         void prune(const std::unordered_set<std::string>& keep_names);
-        void clear() { tensors_.clear(); }
+        void clear() {
+            tensors_.clear();
+            spare_.clear();
+        }
     };
 }
 

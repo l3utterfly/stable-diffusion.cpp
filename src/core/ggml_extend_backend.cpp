@@ -697,6 +697,10 @@ ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
         }
 
         ggml_backend_synchronize(backend);
+#ifndef SD_USE_UPSTREAM_GGML
+        status = ggml_backend_get_status(backend);
+        if (status != GGML_STATUS_SUCCESS) break;
+#endif
 
         if (need && !callback_eval(t, false, callback_eval_user_data)) {
             stopped = true;
@@ -945,6 +949,7 @@ SDBackendManager::~SDBackendManager() {
 }
 
 void SDBackendManager::reset() {
+    cpu_vae_fallback_ = false;
     backends_.clear();
     runtime_assignment_    = {};
     params_assignment_     = {};
@@ -968,10 +973,12 @@ static std::string primary_device_name(const std::string& value) {
 }
 
 ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
+    if (cpu_vae_fallback_ && module == SDBackendModule::VAE) return init_cached_backend("CPU");
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
 }
 
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
+    if (cpu_vae_fallback_ && module == SDBackendModule::VAE) return {runtime_backend(module)};
     std::vector<ggml_backend_t> backends;
     for (const std::string& name : split_device_list(runtime_assignment_.get(module))) {
         ggml_backend_t backend = init_cached_backend(name);
@@ -995,6 +1002,7 @@ std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule m
 }
 
 ggml_backend_t SDBackendManager::params_backend(SDBackendModule module) {
+    if (cpu_vae_fallback_ && module == SDBackendModule::VAE) return runtime_backend(module);
     std::string name = params_assignment_.get(module);
     if (name.empty()) {
         return runtime_backend(module);

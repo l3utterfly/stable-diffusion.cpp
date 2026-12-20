@@ -32,6 +32,7 @@ namespace sd {
           enabled_(enabled && residency_manager != nullptr) {
         static const bool preload_env = [] {
             const char* value = std::getenv("SD_SEGMENT_PRELOAD");
+            if (!value) value = std::getenv("NM_SEG_PRELOAD");
             return value == nullptr || value[0] != '0';
         }();
         preload_enabled_ = enabled_ && preload_env;
@@ -93,7 +94,7 @@ namespace sd {
                manager->inspect_compute_backend_params(params).missing_bytes > 0;
     }
 
-    bool SegmentWeightPipeline::preload_next(size_t segment_index, const DeviceMemoryRequest& request) {
+    bool SegmentWeightPipeline::reserve_next(size_t segment_index, const DeviceMemoryRequest& request) {
         const size_t next_segment = next_parameter_segment(segment_index);
         auto manager              = residency_manager_.lock();
         if (next_segment == SIZE_MAX || manager == nullptr) {
@@ -105,9 +106,16 @@ namespace sd {
         backend_request.owner_id            = owner_id_;
         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
         protected_params.insert(protected_params.end(), params.begin(), params.end());
-        if (!manager->ensure_compute_backend_capacity(backend_request, params, preferred_eviction_order(),
-                                                      protected_params) ||
-            !manager->prepare_params(params)) {
+        return manager->reserve_compute_backend_params(backend_request, params, preferred_eviction_order(),
+                                                       protected_params);
+    }
+
+    bool SegmentWeightPipeline::preload_next(size_t segment_index) {
+        const size_t next_segment = next_parameter_segment(segment_index);
+        auto manager              = residency_manager_.lock();
+        if (next_segment == SIZE_MAX || manager == nullptr) return false;
+        auto params = next_missing_params(segment_index, next_segment);
+        if (!manager->prepare_params(params)) {
             return false;
         }
         preloaded_params_ = std::move(params);

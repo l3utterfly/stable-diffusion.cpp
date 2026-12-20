@@ -56,6 +56,26 @@ struct WeightAdapter {
                                            ggml_tensor* b,
                                            const std::string& prefix,
                                            ForwardParams forward_params)                                                              = 0;
+    // nightmare (dit/128): a linear with a weight scale (a scaled fp8 file) and its LoRAs as one op, or nullptr
+    virtual ggml_tensor* scaled_linear_with_lora(ggml_context* ctx,
+                                                 ggml_backend_t backend,
+                                                 ggml_tensor* x,
+                                                 ggml_tensor* w,
+                                                 ggml_tensor* weight_scale,
+                                                 ggml_tensor* b,
+                                                 const std::string& prefix,
+                                                 ForwardParams forward_params) {
+        return nullptr;
+    }
+    // nightmare (dit/121): the linear, its LoRAs and what follows its output as one op. build makes that op from the weight
+    // and the LoRA pairs; nullptr when the backend or the LoRAs do not allow it (the caller then builds them apart).
+    using FusedLinear = std::function<ggml_tensor*(ggml_tensor* w, int n_lora, ggml_tensor** down, ggml_tensor** up, const float* scale)>;
+    virtual ggml_tensor* linear_fused(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* x, ggml_tensor* w, const std::string& prefix, const FusedLinear& build,
+                                      int64_t row0 = 0, int64_t rows = 0) {
+        return nullptr;
+    }
+    // nightmare (dit/176): a LoRA made of parts along the outputs touches this weight
+    virtual bool has_joined_lora(const std::string& weight_name) const { return false; }
     virtual ggml_tensor* add_lora_to_output(ggml_context* ctx,
                                             ggml_backend_t backend,
                                             ggml_tensor* x,

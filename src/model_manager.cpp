@@ -934,7 +934,10 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 return true;
             }
 
-            ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            ggml_backend_buffer_t buffer = take_spare_params_buffer(params_buft, chunk_size);
+            if (buffer == nullptr) {
+                buffer = ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            }
             if (buffer == nullptr) {
                 LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
                           chunk_size / (1024.0 * 1024.0));
@@ -1271,7 +1274,11 @@ void ModelManager::release_compute_staging_blocks(bool force,
 
 void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
     if (block.buffer != nullptr) {
-        ggml_backend_buffer_free(block.buffer);
+        if (keep_evicted_buffers_ && !ggml_backend_buffer_is_host(block.buffer)) {
+            spare_params_buffers_.push_back(block.buffer);
+        } else {
+            ggml_backend_buffer_free(block.buffer);
+        }
         block.buffer = nullptr;
     }
     block.mmap_tensor_stores.clear();
@@ -1613,6 +1620,41 @@ size_t ModelManager::other_runtime_resident_bytes(uintptr_t owner_id,
     return total_size;
 }
 
+// Retention applies only at normal stage boundaries. Explicit reclamation,
+// adapter changes and model replacement must still be able to release weights.
+void ModelManager::set_runner_retention(bool dit, bool runners) {
+    if ((keep_dit_ && !dit) || (keep_runners_ && !runners)) {
+        release_compute_staging_blocks(false);
+        release_params_storage_blocks(false);
+    }
+    keep_dit_ = dit;
+    keep_runners_ = runners;
+}
+
+void ModelManager::finish_runner_params(const std::vector<ggml_tensor*>& tensors) {
+    if (keep_runners_) return;
+    if (!keep_dit_) return evict_compute_backend_params(tensors);
+    std::vector<TensorState*> states;
+    if (!resolve_required_tensor_states(tensors, states)) return;
+    std::vector<ggml_tensor*> release;
+    for (auto* state : states) {
+        if (state && state->component != ModelComponent::Diffusion) release.push_back(state->tensor);
+    }
+    evict_compute_backend_params(release);
+}
+
+bool ModelManager::should_release_retained_dit(const std::vector<TensorState*>& states) const {
+    if (!keep_dit_ || std::any_of(states.begin(), states.end(), [](const TensorState* state) {
+            return state != nullptr && state->component == ModelComponent::Diffusion;
+        })) {
+        return false;
+    }
+    if (compute_backend_alloc_size(states, true) <= (size_t(512) << 20)) return false;
+    return std::any_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) {
+        return state && state->component == ModelComponent::Diffusion && state->loaded_to_params_backend;
+    });
+}
+
 bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
     if (tensors.empty()) {
         return true;
@@ -1621,6 +1663,16 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
     std::vector<TensorState*> required_states;
     if (!resolve_required_tensor_states(tensors, required_states)) {
         return false;
+    }
+
+    if (should_release_retained_dit(required_states)) {
+        // A large text encoder for a changed prompt should displace the
+        // retained denoiser without evicting its own preloaded segments.
+        std::unordered_set<TensorState*> diffusion;
+        for (const auto& state : tensor_states_) {
+            if (state && state->component == ModelComponent::Diffusion) diffusion.insert(state.get());
+        }
+        release_params_storage_blocks(false, &diffusion);
     }
 
     if (!load_tensors_to_params_backend(required_states)) {
@@ -1790,6 +1842,8 @@ bool ModelManager::can_prepare_params_during_compute(const std::vector<ggml_tens
     if (!resolve_required_tensor_states(tensors, states)) {
         return false;
     }
+    // Never unmap the retained denoiser while a segment is running.
+    if (should_release_retained_dit(states)) return false;
     for (TensorState* state : states) {
         if (state == nullptr || should_ignore(*state) || is_optional_missing_tensor(state->name)) {
             continue;
@@ -1993,6 +2047,27 @@ bool ModelManager::ensure_compute_backend_capacity(
         return fits();
     };
 
+    // nightmare (dit/156): weights the running graph does not read go first. They were the last resort, so a model's parts that
+    // only the first step uses (Krea 2's text half) stayed and the blocks of every step were reloaded in their place.
+    if (!preferred_eviction_order.empty()) {
+        std::unordered_set<TensorState*> in_graph;
+        for (const auto& candidate_params : preferred_eviction_order) {
+            std::vector<TensorState*> states;
+            if (!resolve_required_tensor_states(candidate_params, states)) {
+                return false;
+            }
+            in_graph.insert(states.begin(), states.end());
+        }
+        for (const auto& state : tensor_states_) {
+            if (state != nullptr && in_graph.find(state.get()) == in_graph.end()) {
+                add_evictable_state(state.get());
+            }
+        }
+        if (!eviction_states.empty() && release_eviction_states()) {
+            return true;
+        }
+    }
+
     for (const auto& candidate_params : preferred_eviction_order) {
         std::vector<TensorState*> candidate_states;
         if (!resolve_required_tensor_states(candidate_params, candidate_states)) {
@@ -2105,4 +2180,70 @@ bool ModelManager::ensure_compute_backend_capacity(
              available_device.c_str(),
              available_budget.c_str());
     return false;
+}
+
+ggml_backend_buffer_t ModelManager::take_spare_params_buffer(ggml_backend_buffer_type_t type, size_t size) {
+    for (auto it = spare_params_buffers_.begin(); it != spare_params_buffers_.end(); ++it) {
+        if (ggml_backend_buffer_get_type(*it) == type && ggml_backend_buffer_get_size(*it) == size) {
+            ggml_backend_buffer_t buffer = *it;
+            spare_params_buffers_.erase(it);
+            ggml_backend_buffer_reset(buffer);
+            return buffer;
+        }
+    }
+    // On a miss, make room before allocating the replacement. Holding on
+    // to every unmatched RPC buffer defeats the reservation's memory cap.
+    while (size > 0 && !spare_params_buffers_.empty()) {
+        ggml_backend_buffer_t buffer = spare_params_buffers_.back();
+        spare_params_buffers_.pop_back();
+        const size_t freed = ggml_backend_buffer_get_size(buffer);
+        size -= std::min(size, freed);
+        ggml_backend_buffer_free(buffer);
+    }
+    return nullptr;
+}
+
+// nightmare (dit/151): a streamed block's weights load while the block before it runs (dit/050). Evicting in that window
+// freed Hexagon buffers, and each free is an RPC that edits the DSP's buffer table on another DSP thread just as the
+// running segment's batch walks it, with no lock. So the eviction comes first, with the NPU idle, and as a DiT's blocks
+// are the same size the evicted buffers are used again as they are: nothing is unmapped, freed, allocated or mapped.
+bool ModelManager::reserve_compute_backend_params(
+    const DeviceMemoryRequest& request,
+    const std::vector<ggml_tensor*>& required_params,
+    const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+    const std::vector<ggml_tensor*>& protected_params) {
+    GGML_ASSERT(spare_params_buffers_.empty());
+    struct ReleaseSpares {
+        ModelManager& manager;
+        ~ReleaseSpares() {
+            manager.keep_evicted_buffers_ = false;
+            for (auto buffer : manager.spare_params_buffers_) ggml_backend_buffer_free(buffer);
+            manager.spare_params_buffers_.clear();
+        }
+    } release{*this};
+    keep_evicted_buffers_ = sd_backend_is(request.compute_backend, "HTP");
+    bool ok               = ensure_compute_backend_capacity(request, required_params, preferred_eviction_order, protected_params);
+    keep_evicted_buffers_ = false;
+
+    std::vector<TensorState*> states;
+    if (ok && !spare_params_buffers_.empty() && resolve_required_tensor_states(required_params, states)) {
+        std::vector<TensorState*> need_alloc;
+        for (TensorState* state : states) {
+            if (state->loaded_to_params_backend || !state->metadata_validated || should_ignore(*state) ||
+                is_optional_missing_tensor(state->name) || can_mmap_storage(*state) ||
+                state->tensor->data != nullptr || state->tensor->view_src != nullptr) {
+                continue;
+            }
+            need_alloc.push_back(state);
+        }
+        std::vector<ParamsStorageBlock*> created;
+        if (!need_alloc.empty() && !alloc_params_buffers(need_alloc, created)) {
+            for (ParamsStorageBlock* block : created) {
+                free_params_storage_block(*block);
+                erase_params_storage_block(block);
+            }
+            ok = false;
+        }
+    }
+    return ok;
 }

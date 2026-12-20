@@ -126,8 +126,27 @@ namespace Fibo2 {
             auto reshape = [&](ggml_tensor* h) {
                 return ggml_reshape_4d(c, h, head_dim, heads, h->ne[1], h->ne[2]);
             };
-            q            = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, reshape(q));
-            k            = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, reshape(k));
+            // dit/057: use the fused norm + RoPE and protect the output projection from FP16 overflow.
+            auto out_proj = std::dynamic_pointer_cast<Linear>(blocks["to_out.0"]);
+            if (sd_backend_is(ctx->backend, "HTP") && out_proj->weight_type() != GGML_TYPE_F8_E4M3) {
+                const char* value = std::getenv("SD_FIBO2_OUT_SCALE");
+                float scale = value ? std::strtof(value, nullptr) : 1.f / 16.f;
+                out_proj->set_scale(std::isfinite(scale) && scale > 0.f ? scale : 1.f / 16.f);
+            }
+            auto norm_q = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]);
+            auto norm_k = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]);
+            q = reshape(q);
+            k = reshape(k);
+            if (pe) {
+                auto qr = norm_q->try_forward_rope(ctx, q, pe);
+                auto kr = qr ? norm_k->try_forward_rope(ctx, k, pe) : nullptr;
+                if (qr && kr) {
+                    auto y = ggml_ext_attention_ext(ctx, qr, kr, reshape(v), heads, nullptr, true, ctx->flash_attn_enabled, 1.f / 128.f);
+                    return out_proj->forward(ctx, y);
+                }
+            }
+            q = norm_q->forward(ctx, q);
+            k = norm_k->forward(ctx, k);
             v            = reshape(v);
             auto prepare = [&](ggml_tensor* h) {
                 if (pe) {
@@ -137,7 +156,7 @@ namespace Fibo2 {
                 return ggml_reshape_3d(c, h, head_dim, h->ne[1], heads * h->ne[3]);
             };
             auto y = ggml_ext_attention_ext(ctx, prepare(q), prepare(k), v, heads, nullptr, true, ctx->flash_attn_enabled);
-            return std::dynamic_pointer_cast<Linear>(blocks["to_out.0"])->forward(ctx, y);
+            return out_proj->forward(ctx, y);
         }
     };
 

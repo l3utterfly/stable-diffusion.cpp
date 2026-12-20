@@ -1452,6 +1452,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
                         std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+#ifndef SD_USE_UPSTREAM_GGML
+                        // Only unconverted plain files are an exact, reloadable source for the
+                        // Hexagon in-place FP8 -> INT8 tile cache (Nightmare Mobile dit/166).
+                        if (!is_zip && dst_tensor->type == GGML_TYPE_F8_E4M3 &&
+                            tensor_storage.type == dst_tensor->type && nbytes_to_read == ggml_nbytes(dst_tensor)) {
+                            auto buft = ggml_backend_buffer_get_type(dst_tensor->buffer);
+                            auto dev  = ggml_backend_buft_get_device(buft);
+                            auto reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                            using SetSource = bool (*)(ggml_tensor*, const char*, uint64_t);
+                            auto set_source = reg ? reinterpret_cast<SetSource>(
+                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_set_fp8_source")) : nullptr;
+                            if (set_source) {
+                                set_source(dst_tensor, file_path.c_str(), tensor_storage.offset);
+                            }
+                        }
+#endif
 
                         t1 = ggml_time_ms();
                         copy_to_backend_time_ms.fetch_add(t1 - t0);
@@ -1465,22 +1481,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
+        // Pace redraws separately from completion (Nightmare Mobile dit/179).
+        int64_t last_tick = 0;
         while (true) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
                 break;
             }
-            size_t curr_num       = total_tensors_processed + current_idx;
-            float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
-            if (log_progress && total_tensors_to_process > 0) {
-                pretty_bytes_progress(static_cast<int>(curr_num),
+            const int64_t now = ggml_time_ms();
+            if (log_progress && total_tensors_to_process > 0 && now - last_tick >= 200) {
+                last_tick = now;
+                pretty_bytes_progress(static_cast<int>(total_tensors_processed + current_idx),
                                       static_cast<int>(total_tensors_to_process),
                                       bytes_processed.load(),
-                                      elapsed_seconds);
+                                      (now - t_start) / 1000.0f);
             }
-            // The long tick only paces the progress bar. Without one it would set the
-            // floor of every streamed segment load (Nightmare Mobile dit/089).
-            std::this_thread::sleep_for(std::chrono::milliseconds(log_progress && total_tensors_to_process > 4 ? 200 : 1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
         for (auto& w : workers) {

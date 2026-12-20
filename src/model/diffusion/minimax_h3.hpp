@@ -230,12 +230,14 @@ namespace MiniMaxH3 {
     struct Attention : public GGMLBlock {
         int64_t heads;
         int64_t head_dim;
+        int64_t rot_dim;
 
         Attention(int64_t hidden_size,
                   int64_t heads,
                   int64_t head_dim,
-                  float eps)
-            : heads(heads), head_dim(head_dim) {
+                  float eps,
+                  int64_t rot_dim = 0)
+            : heads(heads), head_dim(head_dim), rot_dim(rot_dim) {
             int64_t inner      = heads * head_dim;
             blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
             blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
@@ -248,7 +250,9 @@ namespace MiniMaxH3 {
         }
 
         ggml_tensor* project_output(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            return std::dynamic_pointer_cast<Linear>(blocks["out_proj"])->forward(ctx, x);
+            auto out = std::dynamic_pointer_cast<Linear>(blocks["out_proj"]);
+            out->set_scale(sd_backend_is(ctx->backend, "HTP") ? 1.f / 32.f : 1.f);
+            return out->forward(ctx, x);
         }
 
         ggml_tensor* attend(GGMLRunnerContext* ctx,
@@ -266,6 +270,16 @@ namespace MiniMaxH3 {
             auto q = view(0);
             auto k = view(1);
             auto v = view(2);
+            if (pe && rot_dim > 0 && pe->ne[2] * 2 > rot_dim) {
+                auto* qr = try_partial_norm_rope(ctx, q_norm->rope_weight(ctx), q_norm->epsilon(), q, pe, rot_dim);
+                auto* kr = qr ? try_partial_norm_rope(ctx, k_norm->rope_weight(ctx), k_norm->epsilon(), k, pe, rot_dim) : nullptr;
+                if (qr && kr) {
+                    return ggml_ext_attention_ext(ctx, qr, kr, v, static_cast<int>(heads), nullptr, true,
+                                                  ctx->flash_attn_enabled, 1.f / 128.f);
+                }
+                pe = ggml_cont(ctx->ggml_ctx, ggml_view_4d(ctx->ggml_ctx, pe, 2, 2, rot_dim / 2, pe->ne[3],
+                                                          pe->nb[1], pe->nb[2], pe->nb[3], 0));
+            }
             q      = q_norm->forward(ctx, q);
             k      = k_norm->forward(ctx, k);
             if (pe != nullptr) {
@@ -414,7 +428,8 @@ namespace MiniMaxH3 {
             blocks["attn"]       = std::make_shared<Attention>(config.hidden_size,
                                                                config.num_attention_heads,
                                                                config.attention_head_dim,
-                                                               config.qk_norm_eps);
+                                                               config.qk_norm_eps,
+                                                               config.rope_inv_freq_len * 6);
             blocks["mlp"]        = std::make_shared<MLP>(config.hidden_size,
                                                          config.ffn_hidden_size);
             blocks["adaln_proj"] = std::make_shared<AdaLayerNormModulation>(config.time_embed_dim,
@@ -554,6 +569,7 @@ namespace MiniMaxH3 {
             }
             GGML_ASSERT(context->ne[0] == config.text_dim);
             auto condition_proj = std::dynamic_pointer_cast<Linear>(blocks["condition_proj"]);
+            condition_proj->set_scale(sd_backend_is(ctx->backend, "HTP") ? 1.f / 32.f : 1.f);
             auto token_refiner  = std::dynamic_pointer_cast<TokenRefiner>(blocks["token_refiner"]);
             auto projected      = condition_proj->forward(ctx, context);
             sd::ggml_graph_cut::mark_graph_cut(projected,
@@ -596,6 +612,10 @@ namespace MiniMaxH3 {
                                                    1);
                 auto a            = ggml_mul(ctx->ggml_ctx, expanded_inv, pos);
                 angles            = angles == nullptr ? a : ggml_concat(ctx->ggml_ctx, angles, a, 0);
+            }
+            if (angles->ne[0] * 2 < config.attention_head_dim && ctx->backend &&
+                sd_backend_is(ctx->backend, "HTP") && !std::getenv("NM_H3_COMPOSED_ROPE")) {
+                angles = ggml_pad(ctx->ggml_ctx, angles, config.attention_head_dim / 2 - angles->ne[0], 0, 0, 0);
             }
             auto c  = ggml_reshape_4d(ctx->ggml_ctx, ggml_cos(ctx->ggml_ctx, angles), 1, angles->ne[0], angles->ne[1], 1);
             auto s  = ggml_reshape_4d(ctx->ggml_ctx, ggml_sin(ctx->ggml_ctx, angles), 1, angles->ne[0], angles->ne[1], 1);
@@ -1100,8 +1120,41 @@ namespace MiniMaxH3 {
                 std::vector<int32_t> indices(layout.timesteps.size());
                 std::vector<int32_t> upper_indices(layout.timesteps.size());
                 std::vector<float> fractions(layout.timesteps.size());
+                // dit/072: FastH3's compact nine-row table uses the shifted
+                // video and audio Euler times, not a uniform grid.
+                std::vector<float> knots;
+                const char* env = std::getenv("NM_H3_CURVE_KNOTS");
+                if (env && *env) {
+                    while (*env) {
+                        char* end = nullptr;
+                        const float v = std::strtof(env, &end);
+                        if (end == env || !std::isfinite(v) || (!knots.empty() && v <= knots.back()) ||
+                            (*end && *end != ',')) {
+                            knots.clear();
+                            break;
+                        }
+                        knots.push_back(v);
+                        env = *end ? end + 1 : end;
+                    }
+                    if (static_cast<int64_t>(knots.size()) != config.adaln_curve_grid) {
+                        LOG_WARN("Invalid MiniMax-H3 curve knots, using model defaults");
+                        knots.clear();
+                    }
+                }
+                if (knots.empty() && config.adaln_curve_grid == 9) {
+                    knots = {0.f, 1.f / 37.f, 1.f / 13.f, 0.1f, 0.2f, 0.25f, 0.5f, 0.999f, 1.f};
+                }
                 for (size_t i = 0; i < layout.timesteps.size(); ++i) {
-                    float position   = std::clamp(layout.timesteps[i], 0.f, 1.f) * (config.adaln_curve_grid - 1);
+                    const float t = std::clamp(layout.timesteps[i], 0.f, 1.f);
+                    if (knots.size() >= 2) {
+                        size_t k = 0;
+                        while (k + 2 < knots.size() && t >= knots[k + 1]) ++k;
+                        indices[i] = static_cast<int32_t>(k);
+                        upper_indices[i] = static_cast<int32_t>(k + 1);
+                        fractions[i] = std::clamp((t - knots[k]) / (knots[k + 1] - knots[k]), 0.f, 1.f);
+                        continue;
+                    }
+                    float position   = t * (config.adaln_curve_grid - 1);
                     int index        = std::min(static_cast<int>(std::floor(position)),
                                                 static_cast<int>(config.adaln_curve_grid - 2));
                     indices[i]       = index;
