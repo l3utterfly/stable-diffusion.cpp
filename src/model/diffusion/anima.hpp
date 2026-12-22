@@ -260,7 +260,7 @@ namespace Anima {
                 // Fused on backends that have it (both or neither, so q and k share one
                 // channel order); the composed rms_norm + apply_rope everywhere else.
                 auto q_rope = q_norm->try_forward_rope(ctx, q4, pe_q, false);
-                auto k_rope = q_rope != nullptr ? k_norm->try_forward_rope(ctx, k4, pe_k, false) : nullptr;
+                auto k_rope = q_rope != nullptr ? k_norm->try_forward_rope(ctx, k4, pe_k, false, htp_f16_keys(ctx)) : nullptr;
                 if (q_rope == nullptr || k_rope == nullptr) {
                     q_rope = Rope::apply_rope(ctx, q_norm->forward(ctx, q4), pe_q, false);
                     k_rope = Rope::apply_rope(ctx, k_norm->forward(ctx, k4), pe_k, false);

@@ -608,7 +608,7 @@ namespace Qwen {
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };
             auto result = run(cache);
-            if (result.empty() && !flash_attn_used) {
+            if (result.empty() && !flash_attn_used && last_compute_status() != GGML_STATUS_ABORTED) {
                 // Casting an F16 cache back to F32 cannot recover its original values.
                 // Recompute the prefix before executing a graph that falls back from FA.
                 free_cache_ctx_and_buffer();

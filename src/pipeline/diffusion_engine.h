@@ -275,6 +275,7 @@ public:
     void reset_cancel_flag();
 
     enum sd_cancel_mode_t get_cancel_flag();
+    const std::atomic<sd_cancel_mode_t>* cancel_flag() const { return &cancellation_flag; }
 
     size_t max_graph_vram_bytes_for_module(SDBackendModule module);
 

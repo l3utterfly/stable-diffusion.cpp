@@ -1671,6 +1671,7 @@ namespace sd::pipeline {
         }
 
         sd->reset_cancel_flag();
+        SDCancelScope cancel_scope(sd->cancel_flag());
 
         const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_vid_gen_params->ref_image_args);
 

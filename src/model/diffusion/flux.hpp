@@ -241,12 +241,11 @@ namespace Flux {
         float epsilon() const { return eps; }
 
         // Fused RMS norm + RoPE; nullptr when the backend has no kernel for it.
-        ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
+        ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, bool f16_out = false) {
             if (ctx->backend == nullptr || !qknorm_rope_inputs_ok(x, params["scale"], pe)) {
                 return nullptr;
             }
-            ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, params["scale"], pe, eps);
-            return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+            return try_qknorm_rope(ctx, x, params["scale"], pe, eps, false, f16_out);
         }
 
         ggml_tensor* forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
@@ -316,9 +315,10 @@ namespace Flux {
 
         // Fused QK norm + RoPE for q and k together; false (q, k untouched) unless
         // the backend runs both fused, so callers keep their own RoPE path otherwise.
+        // On HTP k may come out in F16, ready for flash attention.
         bool try_norm_rope(GGMLRunnerContext* ctx, ggml_tensor** q, ggml_tensor** k, ggml_tensor* pe) {
             auto q_out = std::dynamic_pointer_cast<RMSNorm>(blocks["query_norm"])->try_forward_rope(ctx, *q, pe);
-            auto k_out = q_out ? std::dynamic_pointer_cast<RMSNorm>(blocks["key_norm"])->try_forward_rope(ctx, *k, pe) : nullptr;
+            auto k_out = q_out ? std::dynamic_pointer_cast<RMSNorm>(blocks["key_norm"])->try_forward_rope(ctx, *k, pe, htp_f16_keys(ctx)) : nullptr;
             if (q_out == nullptr || k_out == nullptr) {
                 return false;
             }
@@ -998,7 +998,7 @@ namespace Flux {
                 } else {
                     mlp = ggml_ext_gelu(c, mlp, true);
                 }
-                if (kv_type != GGML_TYPE_F32) {
+                if (k->type != kv_type) {
                     k = ggml_cast(c, k, kv_type);
                 }
                 // Stored as [N, n_head, n_token, d_head], the layout attention permutes V into.

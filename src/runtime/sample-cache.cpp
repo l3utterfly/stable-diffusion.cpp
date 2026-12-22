@@ -164,6 +164,9 @@ namespace sd_sample {
         config.stop_percent = cache_params.spectrum_stop_percent;
 
         size_t total_steps = sigmas.size() > 0 ? sigmas.size() - 1 : 0;
+        if (total_steps > 0 && total_steps <= 8) {
+            config.warmup_steps = std::min(config.warmup_steps, 2);  // four would leave a short run nothing to skip
+        }
         runtime.spectrum.init(config, total_steps);
         runtime.spectrum_enabled = true;
 

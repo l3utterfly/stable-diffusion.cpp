@@ -181,6 +181,9 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
     }
     for (const auto& y : tiles_y) {
         for (const auto& x : tiles_x) {
+            if (sd_poll_cancelled()) {
+                return {};
+            }
             int64_t t1       = ggml_time_ms();
             auto input_tile  = sd_tensor_split_2d(input, input_tile_width, input_tile_height, x.offset * scale_in, y.offset * scale_in);
             auto output_tile = on_processing(input_tile);

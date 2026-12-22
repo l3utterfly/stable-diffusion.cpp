@@ -129,6 +129,8 @@ public:
     const std::map<std::string, std::string>& get_metadata() const { return metadata_; }
     void set_n_threads(int n_threads);
     void set_wtype_override(ggml_type wtype, std::string tensor_type_rules = "");
+    // Load the diffusion model's FP8 E5M2 matrices as E4M3, the FP8 the Hexagon matmuls read.
+    void convert_e5m2_matrices_to_e4m3();
     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                               std::set<std::string> ignore_tensors = {},

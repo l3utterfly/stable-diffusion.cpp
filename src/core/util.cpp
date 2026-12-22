@@ -625,10 +625,18 @@ void pretty_progress(int step, int steps, float time) {
     print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
+static thread_local bool sd_counting_tensors = false;
+
+bool sd_progress_counts_tensors() {
+    return sd_counting_tensors;
+}
+
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
     if (sd_progress_cb) {
-        float time = elapsed_seconds / (step + 1e-6f);
+        float time          = elapsed_seconds / (step + 1e-6f);
+        sd_counting_tensors = true;
         sd_progress_cb(step, steps, time, sd_progress_cb_data);
+        sd_counting_tensors = false;
         return;
     }
     if (step == 0) {
@@ -737,6 +745,50 @@ void sd_set_sampling_callback(void (*callback)(bool, void*), void* data) {
 
 void sd_notify_sampling(bool active) {
     if (sd_sampling_cb != nullptr) sd_sampling_cb(active, sd_sampling_cb_data);
+}
+
+static thread_local const SDCancelFlag* sd_cancel_flag_ptr = nullptr;
+static thread_local bool sd_cancel_may_poll                = true;
+static void (*sd_cancel_poll_cb)(void*)                    = nullptr;
+static void* sd_cancel_poll_cb_data                        = nullptr;
+
+SDCancelScope::SDCancelScope(const SDCancelFlag* flag, bool may_poll)
+    : previous_(sd_cancel_flag_ptr), previous_may_poll_(sd_cancel_may_poll) {
+    sd_cancel_flag_ptr = flag;
+    sd_cancel_may_poll = may_poll;
+}
+
+SDCancelScope::~SDCancelScope() {
+    sd_cancel_flag_ptr = previous_;
+    sd_cancel_may_poll = previous_may_poll_;
+}
+
+const SDCancelFlag* sd_cancel_flag() {
+    return sd_cancel_flag_ptr;
+}
+
+bool sd_cancelled() {
+    return sd_cancel_flag_ptr != nullptr && sd_cancel_flag_ptr->load(std::memory_order_acquire) == SD_CANCEL_ALL;
+}
+
+bool sd_poll_cancelled() {
+    if (sd_cancel_flag_ptr == nullptr) {
+        return false;
+    }
+    if (sd_cancel_may_poll && !sd_cancelled() && sd_cancel_poll_cb != nullptr) {
+        static thread_local int64_t last_poll_ms = 0;
+        const int64_t now                        = ggml_time_ms();
+        if (now - last_poll_ms >= 250) {
+            last_poll_ms = now;
+            sd_cancel_poll_cb(sd_cancel_poll_cb_data);
+        }
+    }
+    return sd_cancelled();
+}
+
+void sd_set_cancel_poll_callback(void (*callback)(void*), void* data) {
+    sd_cancel_poll_cb      = callback;
+    sd_cancel_poll_cb_data = data;
 }
 
 #ifndef SD_QUIET_LOGS

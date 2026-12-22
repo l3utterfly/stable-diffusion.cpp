@@ -199,7 +199,7 @@ namespace Krea2 {
         }
 
         // Fused RMS norm + RoPE; nullptr when the backend has no kernel for it.
-        ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta) {
+        ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, bool f16_out = false) {
             if (ctx->backend == nullptr) {
                 return nullptr;
             }
@@ -207,8 +207,7 @@ namespace Krea2 {
             if (!qknorm_rope_inputs_ok(x, scale, theta)) {
                 return nullptr;
             }
-            ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, scale, theta, eps);
-            return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+            return try_qknorm_rope(ctx, x, scale, theta, eps, false, f16_out);
         }
     };
 
@@ -335,7 +334,7 @@ namespace Krea2 {
 
             ggml_tensor* out    = nullptr;
             ggml_tensor* q_rope = pe != nullptr ? qnorm->try_forward_rope(ctx, q, pe) : nullptr;
-            ggml_tensor* k_rope = q_rope != nullptr ? knorm->try_forward_rope(ctx, k, pe) : nullptr;
+            ggml_tensor* k_rope = q_rope != nullptr ? knorm->try_forward_rope(ctx, k, pe, htp_f16_keys(ctx)) : nullptr;
             if (q_rope != nullptr && k_rope != nullptr) {
                 out = ggml_ext_attention_ext(ctx, q_rope, k_rope, v, heads, mask, true, ctx->flash_attn_enabled);
             } else {

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdlib>
 #include <filesystem>
@@ -165,6 +166,41 @@ void i64_to_i32_vec(int64_t* src, int32_t* dst, int64_t n) {
     }
 }
 
+// Nearest E4M3 of the same sign, ties to the even code. Past E4M3's largest value (448) it saturates (FancyAI 48f20f8).
+static const uint8_t* e5m2_to_e4m3_table() {
+    static const struct Table {
+        uint8_t codes[256];
+        Table() {
+            uint8_t bytes[256];
+            float e4m3[256], e5m2[256];
+            for (int i = 0; i < 256; ++i) {
+                bytes[i] = static_cast<uint8_t>(i);
+            }
+            ggml_get_type_traits(GGML_TYPE_F8_E4M3)->to_float(bytes, e4m3, 256);
+            ggml_get_type_traits(GGML_TYPE_F8_E5M2)->to_float(bytes, e5m2, 256);
+            for (int i = 0; i < 256; ++i) {
+                const int sign = i & 0x80;
+                if (std::isnan(e5m2[i])) {
+                    codes[i] = static_cast<uint8_t>(sign | 0x7f);
+                    continue;
+                }
+                int best = 0x7e;
+                if (!std::isinf(e5m2[i])) {
+                    const float value = std::fabs(e5m2[i]);
+                    for (int code = 0; code < 0x7f; ++code) {
+                        const float error = std::fabs(e4m3[code] - value), least = std::fabs(e4m3[best] - value);
+                        if (error < least || (error == least && code % 2 == 0)) {
+                            best = code;
+                        }
+                    }
+                }
+                codes[i] = static_cast<uint8_t>(sign | best);
+            }
+        }
+    } table;
+    return table.codes;
+}
+
 void convert_tensor(void* src,
                     ggml_type src_type,
                     void* dst,
@@ -176,6 +212,11 @@ void convert_tensor(void* src,
     if (src_type == dst_type) {
         size_t nbytes = n * ggml_type_size(src_type) / ggml_blck_size(src_type);
         memcpy(((char*)dst), ((char*)src), nbytes);
+    } else if (src_type == GGML_TYPE_F8_E5M2 && dst_type == GGML_TYPE_F8_E4M3) {
+        const uint8_t* table = e5m2_to_e4m3_table();
+        for (int i = 0; i < n; i++) {
+            ((uint8_t*)dst)[i] = table[((const uint8_t*)src)[i]];
+        }
     } else if (src_type == GGML_TYPE_F32) {
         if (dst_type == GGML_TYPE_F16) {
             ggml_fp32_to_fp16_row((float*)src, (ggml_fp16_t*)dst, n);
@@ -935,6 +976,22 @@ void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_ru
     }
     invalidate_file_data();
     ++revision_;
+}
+
+void ModelLoader::convert_e5m2_matrices_to_e4m3() {
+    bool changed = false;
+    for (auto& [name, tensor] : tensor_storage_map) {
+        if (tensor.type == GGML_TYPE_F8_E5M2 && tensor.expected_type == GGML_TYPE_COUNT && tensor.n_dims == 2 &&
+            tensor.ne[0] % 32 == 0 && tensor.ne[1] % 32 == 0 && starts_with(name, "model.diffusion_model.") &&
+            ends_with(name, ".weight")) {
+            tensor.expected_type = GGML_TYPE_F8_E4M3;
+            changed              = true;
+        }
+    }
+    if (changed) {
+        invalidate_file_data();
+        ++revision_;
+    }
 }
 
 void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {

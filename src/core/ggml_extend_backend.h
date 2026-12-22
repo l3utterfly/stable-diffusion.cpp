@@ -100,6 +100,8 @@ ggml_backend_buffer_t sd_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t dev
                                                           size_t max_tensor_size);
 ggml_backend_t sd_backend_cpu_init();
 bool sd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads);
+// CPU (asked before each node, on its worker threads) and Hexagon (between op batches, on the computing thread)
+bool sd_backend_set_abort_callback(ggml_backend_t backend, ggml_abort_callback callback, void* data);
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
 void sd_backend_clear_buffer_cache(ggml_backend_t backend);
 

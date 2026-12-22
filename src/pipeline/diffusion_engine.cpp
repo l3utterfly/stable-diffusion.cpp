@@ -228,6 +228,9 @@ bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
         LOG_ERROR("cannot identify updated diffusion model");
         return false;
     }
+    if (sd_backend_is(backend_for(SDBackendModule::DIFFUSION), "HTP")) {
+        candidate.convert_e5m2_matrices_to_e4m3();
+    }
     if (!runner_state_.ready || next_version != version) {
         groups = all_runner_groups();
     } else {
@@ -618,7 +621,8 @@ static bool htp_prefers_int8(SDVersion version, const ModelLoader& loader) {
                           tensor.is_f8_e4m3 ? GGML_TYPE_F8_E4M3 : tensor.type;
         const uint64_t count = tensor.nelements();
         total += count;
-        if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_F8_E4M3) {
+        if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_F8_E4M3 ||
+            type == GGML_TYPE_Q2_K) {
             fast += count;
         }
     }
@@ -1892,6 +1896,7 @@ void StableDiffusionGGML::lora_stat() {
 }
 
 bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_count) {
+    SDCancelScope uncancellable(nullptr);  // a merge must finish or the weights are neither one nor the other
     std::vector<ModelManager::LoraSpec> all_loras;
     all_loras.reserve(lora_count);
     for (uint32_t i = 0; i < lora_count; i++) {

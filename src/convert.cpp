@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,15 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
                                         const TensorStorage& tensor_storage,
                                         ggml_type type,
                                         const TensorTypeRules& tensor_type_rules) {
+    if (tensor_storage.type == GGML_TYPE_I8) {
+        // ComfyUI INT8 is dequantized on export (load_dequantized_int8_for_export), so the rules see a float weight.
+        // What they leave alone becomes F16: raw I8 would lose the ConvRot settings, which neither format can carry.
+        TensorStorage plain       = tensor_storage;
+        plain.type                = GGML_TYPE_F16;
+        plain.is_int8_tensorwise  = false;
+        plain.int8_convrot        = false;
+        return get_export_tensor_type(model_loader, plain, type, tensor_type_rules);
+    }
     const std::string& name = tensor_storage.name;
     ggml_type tensor_type   = tensor_storage.type;
     ggml_type dst_type      = type;
@@ -58,6 +68,23 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
     return tensor_type;
 }
 
+static const TensorStorage* find_int8_scale(ModelLoader& model_loader, const TensorStorage& weight) {
+    auto& map = model_loader.get_tensor_storage_map();
+    auto it   = map.find(weight.name + "_scale");
+    return it == map.end() ? nullptr : &it->second;
+}
+
+// The scale of an INT8 weight is baked in on export; written out as well, the runner would apply it twice.
+static bool is_int8_scale(ModelLoader& model_loader, const TensorStorage& tensor) {
+    static const std::string suffix = "_scale";
+    if (!ends_with(tensor.name, ".weight_scale")) {
+        return false;
+    }
+    auto& map = model_loader.get_tensor_storage_map();
+    auto it   = map.find(tensor.name.substr(0, tensor.name.size() - suffix.size()));
+    return it != map.end() && it->second.type == GGML_TYPE_I8;
+}
+
 static bool collect_tensors_for_export(ModelLoader& model_loader,
                                        ggml_type type,
                                        const TensorTypeRules& tensor_type_rules,
@@ -66,6 +93,9 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
     tensors.reserve(model_loader.get_tensor_storage_map().size());
     for (const auto& kv : model_loader.get_tensor_storage_map()) {
         const TensorStorage& tensor_storage = kv.second;
+        if (is_int8_scale(model_loader, tensor_storage)) {
+            continue;
+        }
         TensorExportInfo info;
         info.storage = tensor_storage;
         info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules);
@@ -131,7 +161,90 @@ static bool preallocate_output_file(const std::string& output_path, uint64_t fil
     return true;
 }
 
+// ComfyUI's ConvRot stores W R, R a butterfly of +-1 / sqrt(group) over groups of a row. R is its own inverse.
+static void unrotate_convrot(float* w, int64_t n_elements, int group_size) {
+    const float inv = 1.0f / std::sqrt((float)group_size);
+    for (int64_t i = 0; i < n_elements; ++i) {
+        w[i] *= inv;
+    }
+    for (int64_t stride = 1; stride < group_size; stride *= 4) {
+        for (int64_t base = 0; base + 4 * stride <= n_elements; base += 4 * stride) {
+            for (int64_t s = base; s < base + stride; ++s) {
+                const float a = w[s], b = w[s + stride], c = w[s + 2 * stride], d = w[s + 3 * stride];
+                w[s]              = a + b + c - d;
+                w[s + stride]     = a + b - c + d;
+                w[s + 2 * stride] = a - b + c + d;
+                w[s + 3 * stride] = -a + b + c + d;
+            }
+        }
+    }
+}
+
+// FancyAI (8ee52a0, 2e3759b): value = int8 x scale (one, or one per output row), then the rotation undone.
+static bool load_dequantized_int8_for_export(ModelLoader& model_loader, TensorExportJob& job) {
+    const TensorStorage& storage = job.info.storage;
+    const TensorStorage* scales  = find_int8_scale(model_loader, storage);
+    if (scales == nullptr) {
+        job.error = "INT8 tensor '" + storage.name + "' has no weight_scale";
+        return false;
+    }
+    const int64_t n         = storage.nelements();
+    const int64_t n_per_row = storage.ne[0];
+    const int64_t n_rows    = n_per_row > 0 ? n / n_per_row : 0;
+    if (n_rows <= 0) {
+        job.error = "INT8 tensor '" + storage.name + "' is empty";
+        return false;
+    }
+    if (storage.int8_convrot) {
+        int group = storage.int8_convrot_group_size;
+        while (group > 1 && group % 4 == 0) {
+            group /= 4;
+        }
+        if (group != 1 || n_per_row % storage.int8_convrot_group_size != 0) {
+            job.error = "invalid ComfyUI convrot group size for tensor '" + storage.name + "'";
+            return false;
+        }
+    }
+
+    std::vector<int8_t> raw((size_t)n);
+    ggml_context* ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    if (ctx == nullptr) {
+        job.error = "ggml_init failed for tensor '" + storage.name + "'";
+        return false;
+    }
+    ggml_tensor* tensor = ggml_new_tensor(ctx, GGML_TYPE_I8, storage.n_dims, storage.ne);
+    tensor->data        = raw.data();
+    const bool loaded   = model_loader.load_tensor(storage, tensor);
+    ggml_free(ctx);
+    std::vector<float> scale;
+    if (!loaded || !model_loader.load_float_tensor(scales->name, scale)) {
+        job.error = "failed to load INT8 tensor '" + storage.name + "'";
+        return false;
+    }
+    const int64_t out_features = storage.ne[storage.n_dims - 1];
+    if (scale.size() != 1 && (int64_t)scale.size() != out_features) {
+        job.error = "unsupported weight_scale shape for tensor '" + storage.name + "'";
+        return false;
+    }
+
+    std::vector<float> values(raw.begin(), raw.end());
+    const int64_t n_per_scale = n / (int64_t)scale.size();
+    for (int64_t i = 0; i < n; ++i) {
+        values[(size_t)i] *= scale[(size_t)(i / n_per_scale)];
+    }
+    if (storage.int8_convrot) {
+        unrotate_convrot(values.data(), n, storage.int8_convrot_group_size);
+    }
+    job.data.resize(export_tensor_nbytes(job.info));
+    convert_tensor(values.data(), GGML_TYPE_F32, job.data.data(), job.info.type, (int)n_rows, (int)n_per_row,
+                   get_imatrix_collector().get_values(convert_tensor_name(storage.name, model_loader.get_sd_version())));
+    return true;
+}
+
 static bool load_tensor_for_export(ModelLoader& model_loader, TensorExportJob& job) {
+    if (job.info.storage.type == GGML_TYPE_I8) {
+        return load_dequantized_int8_for_export(model_loader, job);
+    }
     size_t mem_size = 1 * 1024 * 1024;
     mem_size += ggml_tensor_overhead();
     TensorStorage output_storage = job.info.storage;
@@ -459,6 +572,10 @@ static bool load_model_into_memory(ModelLoader& model_loader,
     std::map<ModelComponent, std::map<std::string, ggml_tensor*>> groups;
     size_t total_bytes = 0;
     for (const auto& [name, storage] : storage_map) {
+        if (storage.type == GGML_TYPE_I8) {
+            LOG_ERROR("cannot merge a LoRA while converting INT8 weights; convert the model first ('%s')", name.c_str());
+            return false;
+        }
         ggml_type load_type         = storage.type;
         const ggml_type export_type = get_export_tensor_type(model_loader, storage, output_type, type_rules);
         const bool quant_src        = ggml_is_quantized(storage.type);

@@ -24,6 +24,7 @@ struct SpectrumState {
     int num_cached          = 0;
     float curr_ws           = 2.0f;
     int K                   = 6;
+    int total_steps         = 50;
     int stop_step           = 0;
     int total_steps_skipped = 0;
 
@@ -36,6 +37,7 @@ struct SpectrumState {
         num_cached          = 0;
         curr_ws             = (float)cfg.window_size;
         K                   = std::max(cfg.m + 1, 6);
+        this->total_steps   = std::max(1, (int)total_steps);
         stop_step           = (int)(cfg.stop_percent * (float)total_steps);
         total_steps_skipped = 0;
         H_buf.clear();
@@ -43,7 +45,7 @@ struct SpectrumState {
     }
 
     float taus(int step_cnt) const {
-        return (step_cnt / 50.0f) * 2.0f - 1.0f;
+        return (step_cnt / (float)total_steps) * 2.0f - 1.0f;
     }
 
     bool should_predict() {

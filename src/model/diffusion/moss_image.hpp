@@ -62,7 +62,7 @@ namespace MOSSImage {
         static const bool composed_rope = std::getenv("NM_MOSS_COMPOSED_ROPE") != nullptr;
         if (!composed_rope && sd_backend_is(ctx->backend, "HTP")) {
             auto q_rope = q_norm.try_forward_rope(ctx, q, pe, false);
-            auto k_rope = q_rope ? k_norm.try_forward_rope(ctx, k, pe, false) : nullptr;
+            auto k_rope = q_rope ? k_norm.try_forward_rope(ctx, k, pe, false, htp_f16_keys(ctx)) : nullptr;
             if (q_rope && k_rope) {
                 return ggml_ext_attention_ext(ctx, q_rope, k_rope, v, q->ne[1], nullptr, true, ctx->flash_attn_enabled, 1.f);
             }

@@ -26,6 +26,30 @@ __STATIC_INLINE__ bool qknorm_rope_inputs_ok(ggml_tensor* x, ggml_tensor* weight
            ggml_nelements(weight) == x->ne[0] && ggml_nelements(theta) >= x->ne[2] * 2 * x->ne[0];
 }
 
+// Flash attention on HTP reads its keys as F16. True when the fused norm + RoPE may write them that way, with nothing
+// left to scale or cast afterwards (FancyAI c05d8ee, 24d440f). SD_HTP_F16_KEYS=0 keeps the F32 output and the cast.
+__STATIC_INLINE__ bool htp_f16_keys(GGMLRunnerContext* ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("SD_HTP_F16_KEYS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled && ctx->flash_attn_enabled && !ctx->sage_attn_enabled && ctx->attn_scale <= 0.f &&
+           ctx->backend != nullptr && sd_backend_is(ctx->backend, "HTP");
+}
+
+// The fused op in the wanted type, in F32 when only that is supported, or nullptr.
+__STATIC_INLINE__ ggml_tensor* try_qknorm_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* weight, ggml_tensor* theta,
+                                               float eps, bool split_half = false, bool f16_out = false) {
+    if (f16_out) {
+        ggml_tensor* out = ggml_qknorm_rope_typed(ctx->ggml_ctx, x, weight, theta, eps, split_half, GGML_TYPE_F16);
+        if (ggml_backend_supports_op(ctx->backend, out)) {
+            return out;
+        }
+    }
+    ggml_tensor* out = ggml_qknorm_rope_typed(ctx->ggml_ctx, x, weight, theta, eps, split_half, GGML_TYPE_F32);
+    return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+}
+
 // dit/071,074: only a prefix rotates in the H3 DiT and video VAE. Reorder
 // those channels and their RMS weights identically for Q and K, so
 // their dot product is unchanged. Identity rotations preserve the tail.
@@ -1490,7 +1514,7 @@ public:
     }
     float epsilon() const { return eps; }
 
-    ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, bool interleaved = true) {
+    ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, bool interleaved = true, bool f16_out = false) {
         if (ctx->backend == nullptr) {
             return nullptr;
         }
@@ -1504,8 +1528,7 @@ public:
         if (!interleaved) {
             // Native split-half rotation (dit/119) skips the permutation on HTP.
             if (sd_backend_is(ctx->backend, "HTP")) {
-                auto* out = ggml_qknorm_rope_half(ctx->ggml_ctx, x, w, theta, eps);
-                if (ggml_backend_supports_op(ctx->backend, out)) {
+                if (auto* out = try_qknorm_rope(ctx, x, w, theta, eps, true, f16_out)) {
                     return out;
                 }
             }
@@ -1523,8 +1546,7 @@ public:
             x = ggml_reshape_4d(c, ggml_cont(c, ggml_permute(c, x, 1, 0, 2, 3)), d, heads, len, 1);
             w = ggml_reshape_1d(c, ggml_cont(c, ggml_transpose(c, ggml_reshape_2d(c, w, d / 2, 2))), d);
         }
-        ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, w, theta, eps);
-        return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+        return try_qknorm_rope(ctx, x, w, theta, eps, false, f16_out);
     }
 };
 

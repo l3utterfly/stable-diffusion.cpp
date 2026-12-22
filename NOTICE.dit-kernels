@@ -16,3 +16,15 @@ https://creativecommons.org/licenses/by-nc/4.0/
 https://github.com/AbrahamPaulJ/nightmare-mobile/blob/4f93efc1875da60e206b541141cb070bc98c7847/NOTICE
 Separate permissions from the author are independent of this notice.
 Pre-existing code retains its own copyright and license.
+
+Engine changes adapted from FancyAI's stable-diffusion.cpp fork
+Copyright (c) 2026 Mr-J-369
+
+https://github.com/Mr-J-369/fancyai-sdcpp at 5998e18
+
+Adapted cancellation inside a step (b0d2539), fp16 attention keys
+(08a1a74, 24d440f), ComfyUI INT8 settings from file metadata and
+unprefixed markers (2e3759b, e10f1a1), INT8 dequantization on conversion
+(8ee52a0, 2e3759b), FP8 E5M2 as E4M3 (48f20f8) and the Spectrum cache's
+step scaling (f950be1). The Layla maintainer reports the author's
+permission to use the code in Layla.

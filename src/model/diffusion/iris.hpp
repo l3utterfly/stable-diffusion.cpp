@@ -98,7 +98,7 @@ namespace Iris {
             auto v   = ggml_reshape_4d(c, qkv[2], dim / heads, heads, x->ne[1], x->ne[2]);
             if (qk_norm && pe && x->ne[2] == 1 && !std::getenv("NM_IRIS_COMPOSED_ROPE")) {
                 auto qr = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"])->try_forward_rope(ctx, q, pe);
-                auto kr = qr ? std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"])->try_forward_rope(ctx, k, pe) : nullptr;
+                auto kr = qr ? std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"])->try_forward_rope(ctx, k, pe, true, htp_f16_keys(ctx)) : nullptr;
                 if (qr && kr) {
                     auto out = ggml_ext_attention_ext(ctx, qr, kr, v, heads, mask, true, ctx->flash_attn_enabled);
                     return std::dynamic_pointer_cast<Linear>(blocks["proj"])->forward(ctx, out);

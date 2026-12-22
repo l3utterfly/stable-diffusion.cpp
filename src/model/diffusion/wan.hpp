@@ -186,7 +186,7 @@ namespace WAN {
             // Rope::attention everywhere else. Its REPEAT/MUL/ADD/CONT were 66 of 74 s of
             // HTP time in a 4-step 512x320x17 run.
             ggml_tensor* q_rope = mask == nullptr ? try_rope_only(ctx, q, pe) : nullptr;
-            ggml_tensor* k_rope = q_rope != nullptr ? try_rope_only(ctx, k, pe) : nullptr;
+            ggml_tensor* k_rope = q_rope != nullptr ? try_rope_only(ctx, k, pe, htp_f16_keys(ctx)) : nullptr;
             if (q_rope != nullptr && k_rope != nullptr) {
                 x = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, q_rope, k_rope, v, num_heads, mask, true, ctx->flash_attn_enabled);
             } else {
@@ -207,7 +207,7 @@ namespace WAN {
             auto norm_k = std::dynamic_pointer_cast<UnaryBlock>(blocks["norm_k"]);
             auto k      = ggml_reshape_4d(gc, norm_k->forward(ctx, k_proj->forward(ctx, y)), head_dim, num_heads, len, 1);
             auto v      = ggml_reshape_4d(gc, v_proj->forward(ctx, y), head_dim, num_heads, len, 1);
-            auto k_rope = try_rope_only(ctx, k, pe);
+            auto k_rope = try_rope_only(ctx, k, pe, htp_f16_keys(ctx));
             if (k_rope == nullptr) {
                 return {nullptr, nullptr};
             }
@@ -216,7 +216,7 @@ namespace WAN {
             if (!ggml_backend_supports_op(ctx->backend, v_f16)) {
                 v_f16 = ggml_cast(gc, ggml_cont(gc, v), GGML_TYPE_F16);
             }
-            return {ggml_cast(gc, k_rope, GGML_TYPE_F16), ggml_reshape_3d(gc, v_f16, head_dim, len, num_heads)};
+            return {k_rope->type == GGML_TYPE_F16 ? k_rope : ggml_cast(gc, k_rope, GGML_TYPE_F16), ggml_reshape_3d(gc, v_f16, head_dim, len, num_heads)};
         }
 
         // One chunk's queries against every key and value (from kv_chunk), then the output projection:
@@ -245,15 +245,14 @@ namespace WAN {
         // row's mean square, f32 rounds mean(x^2) + eps to eps exactly, so its norm is a
         // uniform x / sqrt(eps), undone by a weight of sqrt(eps). Same interleaved pairs
         // and the same pe table as Rope::apply_rope(rope_interleaved = true).
-        static ggml_tensor* try_rope_only(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
+        static ggml_tensor* try_rope_only(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, bool f16_out = false) {
             // x: [N, n_token, n_head, d_head]
             if (ctx->backend == nullptr || x->type != GGML_TYPE_F32) {
                 return nullptr;
             }
             const float eps  = 1e12f;
             ggml_tensor* w   = ggml_fill(ctx->ggml_ctx, ggml_view_1d(ctx->ggml_ctx, x, x->ne[0], 0), 1e6f);
-            ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, w, pe, eps);
-            return ggml_backend_supports_op(ctx->backend, w) && ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+            return ggml_backend_supports_op(ctx->backend, w) ? try_qknorm_rope(ctx, x, w, pe, eps, false, f16_out) : nullptr;
         }
     };
 

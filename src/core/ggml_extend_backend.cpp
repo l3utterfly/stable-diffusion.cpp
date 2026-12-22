@@ -643,6 +643,20 @@ bool sd_backend_cpu_set_n_threads(ggml_backend_t backend, int n_threads) {
     return false;
 }
 
+bool sd_backend_set_abort_callback(ggml_backend_t backend, ggml_abort_callback callback, void* data) {
+    auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !sd_backend_is(backend, "HTP"))) {
+        return false;
+    }
+    auto set = (ggml_backend_set_abort_callback_t)ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(dev), "ggml_backend_set_abort_callback");
+    if (set == nullptr) {
+        return false;
+    }
+    set(backend, callback, data);
+    return true;
+}
+
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled) {
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     if (dev == nullptr) {

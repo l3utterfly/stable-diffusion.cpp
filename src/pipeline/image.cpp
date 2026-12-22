@@ -855,6 +855,7 @@ namespace sd::pipeline {
         }
 
         sd->reset_cancel_flag();
+        SDCancelScope cancel_scope(sd->cancel_flag());
 
         int64_t t0            = ggml_time_ms();
         sd->vae_tiling_params = sd_img_gen_params->vae_tiling_params;

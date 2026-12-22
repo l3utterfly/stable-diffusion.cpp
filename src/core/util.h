@@ -1,6 +1,7 @@
 #ifndef __SD_CORE_UTIL_H__
 #define __SD_CORE_UTIL_H__
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -96,6 +97,30 @@ void sd_trace_stage(const char* model, const char* stage);
 #endif
 void sd_set_sampling_callback(void (*callback)(bool, void*), void* data);
 void sd_notify_sampling(bool active);
+
+// Cancelling inside a step (FancyAI b0d2539). The generation on this thread installs its context's flag, so cancelling
+// one context leaves the others alone. Graph segments and VAE tiles ask before they start, CPU graphs before each node and
+// Hexagon graphs between op batches.
+// SDCancelScope(nullptr) makes a stretch of work uncancellable: a LoRA merged halfway would leave broken weights.
+using SDCancelFlag = std::atomic<sd_cancel_mode_t>;
+class SDCancelScope {
+    const SDCancelFlag* previous_;
+    bool previous_may_poll_;
+
+public:
+    // may_poll: false on a helper thread, where the poll callback would run beside the generating thread's
+    explicit SDCancelScope(const SDCancelFlag* flag, bool may_poll = true);
+    ~SDCancelScope();
+    SDCancelScope(const SDCancelScope&)            = delete;
+    SDCancelScope& operator=(const SDCancelScope&) = delete;
+};
+const SDCancelFlag* sd_cancel_flag();
+bool sd_cancelled();              // the flag alone
+bool sd_poll_cancelled();         // asks the poll callback first, a few times a second at most
+// For a host that only learns of a cancellation by asking: the callback calls sd_cancel_generation() itself.
+void sd_set_cancel_poll_callback(void (*callback)(void*), void* data);
+// True inside a progress callback that counts loaded tensors, which happens during sampling when weights are streamed.
+bool sd_progress_counts_tensors();
 
 ggml_type sd_type_to_ggml_type(sd_type_t sdtype);
 bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules);

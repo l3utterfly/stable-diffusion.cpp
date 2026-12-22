@@ -147,6 +147,30 @@ static bool read_comfy_quant_config(std::ifstream& file,
     return true;
 }
 
+using ComfyQuantConfigs = std::unordered_map<std::string, ComfyQuantConfig>;
+
+// Some ComfyUI exporters write markers without the state-dict prefix ('layers.0.proj.ffn_down.comfy_quant' for
+// 'model.diffusion_model.layers.0.proj.ffn_down.weight'). An exact module name wins, then a suffix that starts at a
+// dot; suffixes that disagree match nothing (FancyAI e10f1a1).
+static ComfyQuantConfigs::const_iterator find_comfy_quant_config(const ComfyQuantConfigs& configs, const std::string& module_name) {
+    auto match = configs.find(module_name);
+    if (match != configs.end()) {
+        return match;
+    }
+    for (size_t dot = module_name.find('.'); dot != std::string::npos; dot = module_name.find('.', dot + 1)) {
+        auto it = configs.find(module_name.substr(dot + 1));
+        if (it == configs.end()) {
+            continue;
+        }
+        if (match != configs.end() && (match->second.format != it->second.format || match->second.convrot != it->second.convrot ||
+                                       match->second.group_size != it->second.group_size)) {
+            return configs.end();
+        }
+        match = it;
+    }
+    return match;
+}
+
 // https://huggingface.co/docs/safetensors/index
 bool read_safetensors_file(const std::string& file_path,
                            std::vector<TensorStorage>& tensor_storages,
@@ -214,7 +238,7 @@ bool read_safetensors_file(const std::string& file_path,
         }
     }
 
-    std::unordered_map<std::string, ComfyQuantConfig> comfy_quant_configs;
+    ComfyQuantConfigs comfy_quant_configs;
     for (const auto& item : header_.items()) {
         const std::string& name = item.key();
         if (name == "__metadata__" || !ends_with(name, ".comfy_quant")) {
@@ -245,6 +269,35 @@ bool read_safetensors_file(const std::string& file_path,
 #endif
         const std::string module_name = name.substr(0, name.size() - std::string(".comfy_quant").size());
         comfy_quant_configs.emplace(module_name, std::move(config));
+    }
+
+    // Other exporters (StarNodes) keep the same settings only in __metadata__._quantization_metadata.layers. Without
+    // them a ConvRot weight is never rotated back and the image comes out grey (FancyAI 2e3759b).
+    const auto metadata_item = header_.find("__metadata__");
+    if (comfy_quant_configs.empty() && metadata_item != header_.end() && metadata_item->is_object()) {
+        const auto quant_item = metadata_item->find("_quantization_metadata");
+        if (quant_item != metadata_item->end() && quant_item->is_string()) {
+            try {
+                const auto quant  = nlohmann::json::parse(quant_item->get<std::string>());
+                const auto layers = quant.value("layers", nlohmann::json::object());
+                for (const auto& layer : layers.items()) {
+                    ComfyQuantConfig config;
+                    config.format     = layer.value().value("format", "");
+                    config.convrot    = layer.value().value("convrot", false);
+                    config.group_size = layer.value().value("convrot_groupsize", 0);
+#ifdef SD_USE_UPSTREAM_GGML
+                    if (config.format == "int8_tensorwise") {
+                        set_error(error, "INT8 tensorwise/convrot is not supported by this ggml build (layer '" + layer.key() + "')");
+                        return false;
+                    }
+#endif
+                    comfy_quant_configs.emplace(layer.key(), std::move(config));
+                }
+            } catch (const std::exception&) {
+                set_error(error, "parsing ComfyUI _quantization_metadata failed in '" + file_path + "'");
+                return false;
+            }
+        }
     }
 
     tensor_storages.clear();
@@ -339,7 +392,7 @@ bool read_safetensors_file(const std::string& file_path,
 
         if (ends_with(name, ".weight")) {
             const std::string module_name = name.substr(0, name.size() - std::string(".weight").size());
-            auto config                   = comfy_quant_configs.find(module_name);
+            auto config                   = find_comfy_quant_config(comfy_quant_configs, module_name);
             if (config != comfy_quant_configs.end() && config->second.format == "int8_tensorwise") {
                 if (type != GGML_TYPE_I8) {
                     set_error(error, "ComfyUI int8_tensorwise weight is not I8: '" + name + "'");
@@ -361,7 +414,7 @@ bool read_safetensors_file(const std::string& file_path,
             }
         } else if (ends_with(name, ".weight_scale")) {
             const std::string module_name = name.substr(0, name.size() - std::string(".weight_scale").size());
-            auto config                   = comfy_quant_configs.find(module_name);
+            auto config                   = find_comfy_quant_config(comfy_quant_configs, module_name);
             if (config != comfy_quant_configs.end() && config->second.format == "int8_tensorwise" &&
                 tensor_storage.n_dims == 2 && tensor_storage.ne[0] == 1) {
                 tensor_storage.ne[0]  = tensor_storage.ne[1];

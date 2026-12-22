@@ -783,7 +783,8 @@ bool GGMLRunner::fits(const std::vector<DeviceMemoryRequest>& requests,
     return true;
 }
 
-bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute) {
+bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute, const SDCancelFlag* cancel_flag, bool may_poll) {
+    SDCancelScope cancel_scope(cancel_flag, may_poll);  // this may be the preload's worker thread
     sd_trace_stage(get_desc().c_str(), "scheduler-compute.begin");
     if (sd_backend_is_cpu(runtime_backend)) {
         sd_backend_cpu_set_n_threads(runtime_backend, n_threads);
@@ -791,6 +792,30 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::f
     if (workspace_.cpu_backend() != nullptr) {
         sd_backend_cpu_set_n_threads(workspace_.cpu_backend(), n_threads);
     }
+    // The backends outlive this graph, so they must not keep the flag.
+    struct AbortGuard {
+        ggml_backend_t backends[2];
+        AbortGuard(ggml_backend_t a, ggml_backend_t b, const SDCancelFlag* flag)
+            : backends{a, b} {
+            for (auto backend : backends) {
+                ggml_abort_callback callback = nullptr;
+                if (flag != nullptr) {
+                    // Only the Hexagon backend asks on this thread, where the host may be polled.
+                    callback = backend != nullptr && sd_backend_is(backend, "HTP")
+                                   ? +[](void*) { return sd_poll_cancelled(); }
+                                   : +[](void* data) {
+                                         return static_cast<const SDCancelFlag*>(data)->load(std::memory_order_acquire) == SD_CANCEL_ALL;
+                                     };
+                }
+                sd_backend_set_abort_callback(backend, callback, const_cast<SDCancelFlag*>(flag));
+            }
+        }
+        ~AbortGuard() {
+            for (auto backend : backends) {
+                sd_backend_set_abort_callback(backend, nullptr, nullptr);
+            }
+        }
+    } abort_guard(runtime_backend, workspace_.cpu_backend(), cancel_flag);
     auto scheduler = workspace_.scheduler();
     GGML_ASSERT(scheduler != nullptr);
     ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
@@ -826,6 +851,9 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::f
 #endif
     if (status != GGML_STATUS_SUCCESS) {
         last_compute_status_ = status;
+        if (status == GGML_STATUS_ABORTED && sd_cancelled()) {
+            return false;
+        }
 #ifndef SD_USE_UPSTREAM_GGML
         // Query the backend even when compute_async failed synchronously.
         // The regular ggml status doesn't say which HTP resource failed.
@@ -978,10 +1006,18 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         const auto& segment = plan.segments[index];
         const bool last     = index + 1 == plan.segments.size();
         auto fail_segment   = [&](const char* phase) {
+            if (sd_cancelled()) {
+                last_compute_status_ = GGML_STATUS_ABORTED;
+                LOG_VERBOSE("%s cancelled at segment %zu/%zu", get_desc().c_str(), index + 1, plan.segments.size());
+                return std::nullopt;
+            }
             LOG_ERROR("%s segment %zu/%zu (%s) failed during %s", get_desc().c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
             return std::nullopt;
         };
+        if (sd_poll_cancelled()) {
+            return fail_segment("start");
+        }
         cut_cache_.prune(segment.live_cut_names);
         bindings.reset(segment);
         if (!bindings.bind_cached_inputs(segment, get_desc().c_str())) {
@@ -1043,7 +1079,11 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         };
         lap(T_MEASURE);
         sd_trace_stage(get_desc().c_str(), "weights-prepare.begin");
-        if (!weights.segment_start(index, ensure_capacity)) {
+        const bool weights_ready = [&] {
+            SDCancelScope uncancellable(nullptr);  // LoRA merges run in here
+            return weights.segment_start(index, ensure_capacity);
+        }();
+        if (!weights_ready) {
             return fail_segment("weight preparation");
         }
         sd_trace_stage(get_desc().c_str(), "weights-prepare.end");
@@ -1093,11 +1133,12 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
                              weights.reserve_next(index, prefetch_requests.front());
         lap(T_RESERVE);
         if (preload) {
-            int64_t exec_end = 0;
+            int64_t exec_end      = 0;
+            const auto cancel_flag = sd_cancel_flag();
             // Synchronous weight loads would otherwise leave the device idle between segments.
             std::thread worker([&]() {
                 try {
-                    executed = execute_segment(segment_graph, n_threads, before_compute);
+                    executed = execute_segment(segment_graph, n_threads, before_compute, cancel_flag, false);
                 } catch (...) {
                     executed = false;
                 }
@@ -1106,6 +1147,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
             sd_trace_stage(get_desc().c_str(), "weights-preload.begin");
             bool preloaded = false;
             try {
+                SDCancelScope uncancellable(nullptr);
                 preloaded = weights.preload_next(index);
             } catch (...) {
                 LOG_WARN("segment preload failed, retrying at next segment");
@@ -1119,7 +1161,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
             seg_tq = exec_end;
             lap(T_STALL);
         } else {
-            executed = execute_segment(segment_graph, n_threads, before_compute);
+            executed = execute_segment(segment_graph, n_threads, before_compute, sd_cancel_flag());
             lap(T_EXEC);
         }
         if (!executed) {
